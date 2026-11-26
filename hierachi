@@ -1,0 +1,2090 @@
+"""
+lettrage_hierarchique — pipeline de lettrage hiérarchique (Spark + OR-Tools CP-SAT).
+
+Version mono-fichier du profil ``hierarchical`` de lettrage-engine 4.1.0, pour
+tester sur Databricks sans installer de wheel. Mêmes règles, mêmes résultats.
+
+Principe
+--------
+Dans un PÉRIMÈTRE strict (contrat + société + domaine + devise), le moteur forme
+des paquets équilibrés (somme nulle, au moins un débit et un crédit) par NIVEAUX
+de preuve, du plus probant au moins probant :
+
+    N1_CODE                 même code des lettrages passés        (8 écritures max)
+    N2_REF_COMPLEMENTAIRE   + même référence complémentaire        (6 max)
+    N3_REF_EXTERNE          + même référence externe               (6 max)
+    N4_RELATION_F30/F90/FMAX + relation d'actes, sur 30 j, 90 j, puis sans limite
+
+Les preuves se cumulent : le niveau k accepte aussi celles des niveaux 1..k-1
+(c'est ce qui retrouve le lettrage partiel). Chaque écriture d'un paquet doit être
+liée à une autre écriture du paquet. Une écriture sans aucune preuve reste au
+résiduel : il n'y a pas de niveau « montant seul ».
+
+Un seul objectif CP-SAT classe les paquets par (rang, taille, étendue) avec des
+poids dominants : chaque résolution renvoie le meilleur paquet, on le retire, on
+recommence. On épuise ainsi N1, puis N2, etc., sans une passe par niveau.
+
+Revue (SOURCE_LETTRAGE = A_REVOIR, motif dans MOTIF_REVUE)
+-----------------------------------------------------------
+NON_PROUVE     le solveur n'a pas prouvé son choix dans le délai
+AMBIGU         un autre paquet valide, de rang égal ou meilleur et pas plus grand,
+               partage une écriture (les écritures d'un paquet ambigu restent
+               concurrentes pour les paquets suivants du même rang)
+CONFLIT_CODE   deux codes de lettrage passés différents dans le paquet
+CLE_GROSSIERE  longue étendue, reliée seulement par des clés ou des actes portés
+               par beaucoup d'écritures du périmètre
+NON_CONNEXE    deux sous-groupes reliés chacun, qui ne s'équilibrent qu'ensemble
+
+Étapes de run_pipeline
+----------------------
+  1. charger_et_nettoyer      chargement, nettoyage, exclusions, colonnes techniques
+  2. classifier_groupes       taille de chaque périmètre et délai adaptatif
+  3. construire_index_relations  paires d'actes par compte, diffusées aux exécuteurs
+  4. résolution               une UDF applyInPandas par périmètre (resoudre_groupe)
+  5. écriture du détail       colonnes source + colonnes de résultat
+  6. postprocess              statistiques par compte, cohérence par paquet
+  7. _save_run_history        une ligne de métriques par exécution
+
+Utilisation sur Databricks
+--------------------------
+Déposer ce fichier dans le workspace, à côté d'un notebook de test, puis :
+
+    # OR-Tools : la version déjà installée sur le cluster convient (toute version 9.x).
+    # Sinon, sur un runtime en pandas 1.x, prendre une version < 9.8 (les suivantes
+    # exigent pandas >= 2) :
+    %pip install "ortools>=9.4,<9.8"
+    dbutils.library.restartPython()
+
+    import lettrage_hierarchique as lh
+    lh.auto_test()                                   # contrôle rapide, sans données
+
+    cfg = lh.PipelineConfig(
+        input_table="catalog.schema.ma_table",
+        relation_table="catalog.schema.mes_relations",
+        # ... noms de colonnes et de tables du client ...
+        filter_accounts={"contract_ref": ["C001", "C002"]},   # test sur quelques contrats
+        save_results=False,                                    # rien n'est écrit
+    )
+    detail, stats, coherence = lh.run_pipeline(spark, cfg)
+    display(lh.resume_par_niveau(detail))
+
+Le fichier peut aussi être collé dans une cellule de notebook : tout fonctionne de
+la même façon. Importé comme module, il se déclare « sérialisable par valeur » :
+les exécuteurs n'ont pas besoin de pouvoir l'importer.
+
+Compatibilité : Python >= 3.10, Spark >= 3.3, pandas 1.5 ou 2.x, OR-Tools 9.x (API
+CamelCase, présente dans toutes les versions 9). Pour une même version d'OR-Tools,
+les résultats sont identiques à ceux du dépôt lettrage-engine 4.1.0.
+
+Confidentialité
+---------------
+Aucun nom propre au projet (table, colonne, code métier) n'est écrit ici : les
+valeurs par défaut sont des placeholders, à surcharger dans la cellule de test.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import sys
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import reduce
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from ortools.sat.python import cp_model
+from pyspark.sql import Column, DataFrame, Row, SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql.types import IntegerType, LongType, StringType, StructField, StructType
+
+__version__ = "4.1.0"
+__all__ = [
+    "Niveau",
+    "PipelineConfig",
+    "auto_test",
+    "lettrer_perimetre",
+    "postprocess",
+    "profiler_donnees",
+    "resoudre_groupe",
+    "resume_par_niveau",
+    "run_pipeline",
+]
+
+
+# =============================================================================
+# 0. CONSTANTES — vocabulaire des sorties (contrat avec les consommateurs)
+# =============================================================================
+
+# --- SOURCE_LETTRAGE : ce qu'il advient de chaque écriture ---------------------
+SRC_CP_SAT = "CP_SAT"  # paquet trouvé et prouvé : lettré
+SRC_EXACT = "EXACT"  # paire 1:1 (non produite par ce moteur, gardée pour les stats)
+SRC_A_REVOIR = "A_REVOIR"  # paquet trouvé mais incertain : revue humaine
+SRC_RESIDUEL = "RESIDUEL"  # examinée, aucun paquet
+SRC_NON_TRAITE = "NON_TRAITE"  # hors périmètre (singleton, groupe trop grand, limite de test)
+SOURCES_LETTREES = (SRC_CP_SAT, SRC_EXACT)
+
+# --- STATUT_SOLVEUR ----------------------------------------------------------------
+STATUT_OPTIMAL = "OPTIMAL"
+STATUT_EXACT = "EXACT"
+STATUT_BUDGET = "BUDGET_DEPASSE"  # le budget du groupe est épuisé avant la fin
+STATUTS_PROUVES = (STATUT_OPTIMAL, STATUT_EXACT)
+
+# --- BASE_LETTRAGE / CONFIANCE --------------------------------------------------------
+BASE_RELATION = "RELATION"  # niveau relation d'actes
+BASE_CLE = "CLE_PARTAGEE"  # niveau à clé (code, référence complémentaire, externe)
+CONF_UNIVOQUE = "UNIVOQUE"
+CONF_AMBIGU = "AMBIGU"
+
+# --- MOTIF_REVUE (plusieurs motifs joints par "+", dans cet ordre) -----------------------
+MOTIF_NON_PROUVE = "NON_PROUVE"
+MOTIF_AMBIGU = "AMBIGU"
+MOTIF_CONFLIT_CODE = "CONFLIT_CODE"
+MOTIF_CLE_GROSSIERE = "CLE_GROSSIERE"
+MOTIF_NON_CONNEXE = "NON_CONNEXE"
+
+# --- Preuves admises par un niveau : une relation d'actes, ou une clé partagée -------
+PREUVE_RELATION = "relation"
+# preuve -> champ de PipelineConfig qui donne le nom de la colonne
+PREUVES_CLES = {
+    "matching_key": "matching_key_col",
+    "complementary_ref": "complementary_ref_col",
+    "external_ref": "external_ref_col",
+    "main_txn": "main_txn_col",
+}
+
+# --- Colonnes de résultat -------------------------------------------------------------
+COL_ID = "ID_LETTRAGE"
+COL_SOURCE = "SOURCE_LETTRAGE"
+COL_STATUT = "STATUT_SOLVEUR"
+COL_BASE = "BASE_LETTRAGE"
+COL_CONFIANCE = "CONFIANCE"
+COL_PASSE = "PASSE"
+COL_TAILLE = "TAILLE_PAQUET"
+COL_PREUVE = "PREUVE"
+COL_MOTIF = "MOTIF_REVUE"
+COLS_RESULTAT = (COL_ID, COL_SOURCE, COL_STATUT, COL_BASE, COL_CONFIANCE, COL_PASSE, COL_TAILLE, COL_PREUVE, COL_MOTIF)
+
+# --- Colonnes techniques ajoutées par le pipeline ----------------------------------------
+COL_ACTE = "_acte_norm"  # code d'acte normalisé ("" si inconnu), gardé dans le détail
+COL_JOUR = "_jour"  # date comptable en jours depuis 1970 ; retirée avant écriture
+COL_TAILLE_GRP = "_grp_size"  # retirée avant écriture
+COL_TIMEOUT = "_timeout_s"  # retirée avant écriture
+PREFIXE_CLE = "_cle_"  # clés de preuve normalisées, envoyées au solveur seulement
+
+# Nombre de valeurs listées par clé dans PREUVE.
+_VALEURS_PREUVE = 3
+# Budget d'un groupe = ce multiple de son délai adaptatif (si budget_groupe_s est None).
+_FACTEUR_BUDGET = 4
+# Délai utilisé quand le groupe n'a pas de colonne de délai (tests).
+_DELAI_DEFAUT_S = 30
+# Partitions de la résolution : environ 5 groupes par partition, au moins 50.
+_GROUPES_PAR_PARTITION = 5
+_MIN_PARTITIONS = 50
+
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class Niveau:
+    """Un niveau de preuve.
+
+    Attributs:
+        nom: valeur de PASSE (suffixée _F30, _F90, _FMAX si plusieurs étendues).
+        preuve: "relation", ou une clé de PREUVES_CLES ("matching_key", ...) :
+            deux écritures de même valeur non vide sont liées.
+        taille_max: nombre maximal d'écritures d'un paquet de ce niveau.
+        etendues_jours: étendues successives ; chacune est un rang (None = sans limite).
+        echeances_interchangeables: des écritures de même montant, même acte et mêmes
+            clés (échéances mensuelles) sont appariées dans l'ordre des dates, sans
+            être déclarées ambiguës entre elles.
+    """
+
+    nom: str
+    preuve: str
+    taille_max: int = 6
+    etendues_jours: tuple[int | None, ...] = (None,)
+    echeances_interchangeables: bool = False
+
+    def __post_init__(self) -> None:
+        # une liste passée par l'utilisateur devient un tuple (objet figé)
+        object.__setattr__(self, "etendues_jours", tuple(self.etendues_jours))
+
+
+NIVEAUX_DEFAUT = (
+    Niveau("N1_CODE", "matching_key", taille_max=8),
+    Niveau("N2_REF_COMPLEMENTAIRE", "complementary_ref", taille_max=6),
+    Niveau("N3_REF_EXTERNE", "external_ref", taille_max=6),
+    Niveau(
+        "N4_RELATION", PREUVE_RELATION, taille_max=6, etendues_jours=(30, 90, None), echeances_interchangeables=True
+    ),
+)
+
+
+@dataclass
+class PipelineConfig:
+    """Configuration unique du pipeline hiérarchique.
+
+    Les valeurs par défaut sont celles du profil validé au banc d'essai ; les noms de
+    tables et de colonnes sont des placeholders à surcharger. Une colonne absente de
+    la table source désactive simplement la règle qui l'utilise.
+    """
+
+    # --- I/O (placeholders) ------------------------------------------------------------
+    input_table: str = "catalog.schema.input_table"
+    relation_table: str = "catalog.schema.act_relations"
+    output_table: str = "catalog.schema.lettrage_detail"
+    output_stats_table: str = "catalog.schema.lettrage_stats"
+    output_coherence_table: str = "catalog.schema.lettrage_coherence"
+    runs_history_table: str = "catalog.schema.lettrage_runs_history"
+
+    # --- Périmètre : un groupe = une combinaison de ces colonnes ------------------------
+    # Ajouter le tiers ici si besoin. Le code des lettrages passés n'y figure PAS : c'est
+    # la preuve du niveau N1. Mêmes colonnes = clés de jointure avec la table de relations
+    # (seules celles présentes dans cette table sont utilisées).
+    account_keys: list[str] = field(
+        default_factory=lambda: ["contract_ref", "company_code", "business_area", "currency"]
+    )
+
+    # --- Colonnes de la table source --------------------------------------------------------
+    idx_col: str = "_idx"  # identifiant de ligne, créé si absent
+    amount_col: str = "amount"  # montant signé : débit > 0, crédit < 0
+    acte_col: str = "act_code"  # code d'acte (relations)
+    typo_col: str = "typology_label"  # typologie (exclusions)
+    clearing_status_col: str = "clearing_status"  # statut de compensation (exclusions)
+    posting_date_col: str = "posting_date"  # date comptable (étendues)
+    contract_ref_col: str = "contract_ref"  # référence contrat (exclusion par préfixe)
+    matching_key_col: str = "matching_key"  # code des lettrages passés (preuve N1)
+    complementary_ref_col: str = "complementary_ref"  # référence complémentaire (preuve N2)
+    external_ref_col: str = "external_ref"  # référence externe (preuve N3, indicateur)
+    main_txn_col: str = "main_txn"  # opération principale (indicateur)
+    doc_type_col: str = "doc_type"  # type de pièce (règles R1, R2)
+    partner_col: str = "partner_id"  # partenaire (indicateur)
+    account_type_col: str = "account_type"  # type de compte (périmètre R3)
+    category_type_col: str = "category_type"  # catégorie (périmètre R3)
+
+    # --- Table de relations d'actes ------------------------------------------------------------
+    rel_act1_col: str = "act_1"
+    rel_act2_col: str = "act_2"
+    rel_default_col: str = "is_default"  # 1 = relation par défaut, sinon secondaire
+    acte_prefix_pattern: str | None = None  # regex retirée en tête des actes, ex. r"^XX\s+"
+
+    # --- Exclusions au chargement (vide / None = désactivée) ----------------------------------
+    # Comme un filter() Spark, une valeur nulle dans la colonne testée exclut la ligne.
+    typologies_exclues: list[str] = field(default_factory=list)
+    excluded_clearing_status: str | None = None
+    excluded_ref_prefixes: list[str] = field(default_factory=list)
+    # Période exclue (date comptable, bornes incluses, YYYY-MM-DD), typiquement le dernier
+    # mois, encore en cours de lettrage. Active si les deux bornes sont renseignées.
+    dernier_mois_debut: str | None = None
+    dernier_mois_fin: str | None = None
+
+    # --- Règles de cohérence ---------------------------------------------------------------------
+    # R1/R2 : drapeaux de la table de cohérence. R3 : aussi une contrainte dure du moteur.
+    r1_doc_types: list[str] = field(default_factory=list)  # R1 : ces types de pièce...
+    r1_max_days: int = 365  # ... et étendue > r1_max_days
+    r2_doc_types: list[str] = field(default_factory=list)  # R2 : que ces types et > 1 réf. externe
+    # R3 : périmètre = [([types de compte...], catégorie), ...] ; vide = désactivée.
+    r3_scope: list[tuple[Sequence[str], str]] = field(default_factory=list)
+    max_ecart_jours: int = 90  # R3 : étendue max d'un paquet du périmètre R3
+
+    # --- Solveur ------------------------------------------------------------------------------------
+    tolerance: float = 0.0  # écart admis sur la somme d'un paquet, en devise
+    scale: int = 100  # montants convertis en entiers : 100 = centimes
+    num_workers_cpsat: int = 1  # 1 = résolution déterministe
+    seed_cpsat: int = 42
+    max_model_size: int = 20000  # périmètre plus grand -> NON_TRAITE
+    # Délai adaptatif par périmètre, linéaire de 2 écritures (timeout_min) à
+    # max_model_size écritures (timeout_max) ; le budget du groupe en est un multiple.
+    timeout_min: int = 5
+    timeout_max: int = 120
+    log_search_progress: bool = False  # journal interne CP-SAT (développement)
+
+    # --- Moteur hiérarchique ----------------------------------------------------------------------
+    niveaux: list[Niveau] = field(default_factory=lambda: list(NIVEAUX_DEFAUT))
+    cle_conflit: str | None = "matching_key"  # 2 valeurs différentes -> CONFLIT_CODE ; None = off
+    cle_grossiere_max_ecritures: int = 4  # clé (ou acte) portée par plus d'écritures = grossière
+    cle_grossiere_ecart_jours: int | None = 90  # liens grossiers seuls et étendue > -> revue
+    valeurs_cle_vides: list[str] = field(default_factory=list)  # bouche-trous, ex. ["0", "-", "N/A"]
+    router_non_prouves: bool = True  # paquet non prouvé -> A_REVOIR
+    router_ambigus: bool = True  # paquet ambigu -> A_REVOIR
+    ecart_max_jours: int | None = None  # étendue max de tout paquet ; None = aucune
+    temps_par_resolution_s: float = 2.0  # limite d'UNE résolution CP-SAT
+    budget_groupe_s: float | None = None  # None = 4 x le délai adaptatif du groupe
+    max_paquets_par_groupe: int = 5000
+    max_entrees_par_modele: int = 3000  # au-delà : composante traitée par tranches de dates
+
+    # --- Exécution / tests ------------------------------------------------------------------------
+    # filter_accounts : dict {colonne: [valeurs]} (ET entre colonnes) ou liste de tuples
+    # alignés sur account_keys (OU entre tuples). None = tous les comptes.
+    filter_accounts: Any | None = None
+    test_limit: int | None = None  # ne résoudre que les N premiers périmètres
+    n_partitions_hint: int = 2000  # plafond du nombre de partitions de résolution
+    save_results: bool = True  # False : rien n'est écrit (mode test)
+    run_label: str | None = None  # libellé du run dans l'historique
+
+    @property
+    def relations_requises(self) -> bool:
+        """Un niveau utilise-t-il la table de relations ?"""
+        return any(n.preuve == PREUVE_RELATION for n in self.niveaux)
+
+    @property
+    def cles_preuve(self) -> tuple[str, ...]:
+        """Clés lues par le moteur (preuves des niveaux et clé de conflit), triées."""
+        cles = {n.preuve for n in self.niveaux if n.preuve != PREUVE_RELATION}
+        if self.cle_conflit:
+            cles.add(self.cle_conflit)
+        return tuple(sorted(cles))
+
+    def colonne_de(self, cle: str) -> str:
+        """Nom de la colonne source d'une clé de preuve, ex. "external_ref" -> external_ref_col."""
+        return getattr(self, PREUVES_CLES[cle])
+
+    def valider(self) -> None:
+        """Vérifie la configuration sur le driver et lève ValueError avec toutes les erreurs.
+
+        Une erreur de paramétrage échoue tôt, avec un message clair, plutôt que dans
+        un exécuteur au milieu d'un run.
+        """
+        erreurs: list[str] = []
+        if not self.account_keys:
+            erreurs.append("account_keys ne peut pas être vide")
+        if self.tolerance < 0:
+            erreurs.append("tolerance doit être >= 0")
+        if self.scale <= 0:
+            erreurs.append("scale doit être > 0")
+        if self.max_model_size < 2:
+            erreurs.append("max_model_size doit être >= 2")
+        if not 0 < self.timeout_min <= self.timeout_max:
+            erreurs.append("il faut 0 < timeout_min <= timeout_max")
+        if self.num_workers_cpsat < 1:
+            erreurs.append("num_workers_cpsat doit être >= 1")
+        if bool(self.dernier_mois_debut) != bool(self.dernier_mois_fin):
+            erreurs.append("dernier_mois_debut et dernier_mois_fin vont ensemble")
+        for nom in ("ecart_max_jours", "budget_groupe_s", "cle_grossiere_ecart_jours"):
+            valeur = getattr(self, nom)
+            if valeur is not None and valeur <= 0:
+                erreurs.append(f"{nom} doit être > 0 ou None")
+        if self.temps_par_resolution_s <= 0:
+            erreurs.append("temps_par_resolution_s doit être > 0")
+        if self.max_entrees_par_modele < 2:
+            erreurs.append("max_entrees_par_modele doit être >= 2")
+        if self.cle_grossiere_max_ecritures < 2:
+            erreurs.append("cle_grossiere_max_ecritures doit être >= 2")
+        if self.cle_conflit is not None and self.cle_conflit not in PREUVES_CLES:
+            erreurs.append(f"cle_conflit {self.cle_conflit!r} inconnue (attendu : {sorted(PREUVES_CLES)})")
+        erreurs += self._erreurs_niveaux()
+        if erreurs:
+            raise ValueError("Configuration invalide :\n  - " + "\n  - ".join(erreurs))
+
+    def _erreurs_niveaux(self) -> list[str]:
+        """Erreurs de la liste des niveaux (noms, preuves, tailles, étendues)."""
+        erreurs: list[str] = []
+        if not self.niveaux:
+            return ["niveaux ne peut pas être vide"]
+        noms = [n.nom for n in self.niveaux]
+        doublons = sorted({n for n in noms if noms.count(n) > 1})
+        if doublons:
+            erreurs.append(f"niveaux : noms en double {doublons}")
+        admises = (*PREUVES_CLES, PREUVE_RELATION)
+        for k, niveau in enumerate(self.niveaux):
+            ou = f"niveaux[{k}] ({niveau.nom or 'sans nom'})"
+            if not niveau.nom:
+                erreurs.append(f"{ou} : nom obligatoire (c'est la valeur de PASSE)")
+            if niveau.preuve not in admises:
+                erreurs.append(f"{ou} : preuve {niveau.preuve!r} inconnue (attendu : {admises})")
+            elif niveau.preuve != PREUVE_RELATION and self.colonne_de(niveau.preuve) in self.account_keys:
+                erreurs.append(
+                    f"{ou} : la colonne {self.colonne_de(niveau.preuve)} est dans account_keys ; "
+                    "une colonne ne peut pas être à la fois le périmètre et une preuve"
+                )
+            if niveau.taille_max < 2:
+                erreurs.append(f"{ou} : taille_max doit être >= 2")
+            if not niveau.etendues_jours:
+                erreurs.append(f"{ou} : etendues_jours ne peut pas être vide (utiliser (None,))")
+            elif any(j is not None and j <= 0 for j in niveau.etendues_jours):
+                erreurs.append(f"{ou} : etendues_jours : durées positives ou None")
+        return erreurs
+
+
+# =============================================================================
+# 2. JOURNALISATION
+# =============================================================================
+
+
+def _setup_logging() -> logging.Logger:
+    """Logger du pipeline, affiché dans la sortie de la cellule (stdout)."""
+    logger = logging.getLogger("lettrage_hierarchique")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger
+
+
+log = _setup_logging()
+
+
+# =============================================================================
+# 3. MOTEUR HIÉRARCHIQUE (Python pur + OR-Tools, exécuté dans la UDF)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class ParametresMoteur:
+    """Paramètres du moteur pour UN périmètre.
+
+    Les montants sont des entiers (centimes), les dates des entiers (jours).
+    """
+
+    niveaux: tuple[Niveau, ...]
+    tolerance: int = 0
+    plafond_etendue: int | None = None  # étendue max de tout paquet (globale et R3)
+    cle_conflit: str | None = None
+    grossier_max_ecritures: int = 4
+    grossier_ecart_jours: int | None = 90
+    libelles: tuple[tuple[str, str], ...] = ()  # (clé, nom de colonne) pour le texte PREUVE
+    temps_par_resolution_s: float = 2.0
+    num_workers: int = 1
+    seed: int = 42
+    log_search_progress: bool = False
+    max_paquets: int = 5000
+    max_entrees_par_modele: int = 3000
+
+
+@dataclass
+class Paquet:
+    """Un paquet trouvé : positions de ses écritures dans le périmètre et justification."""
+
+    membres: list[int]
+    statut: str  # STATUT_SOLVEUR
+    base: str  # BASE_LETTRAGE
+    confiance: str  # CONFIANCE
+    passe: str  # PASSE
+    preuve: str  # PREUVE
+    alertes: tuple[str, ...] = ()  # motifs de revue trouvés par le moteur
+
+
+@dataclass
+class ResultatPerimetre:
+    paquets: list[Paquet] = field(default_factory=list)
+    budget_depasse: bool = False
+
+
+@dataclass(frozen=True)
+class Rang:
+    """Un rang de l'objectif : un niveau, ses preuves cumulées et une étendue maximale."""
+
+    niveau: Niveau
+    preuves: tuple[str, ...]  # preuves des niveaux 1..k, dans l'ordre des niveaux
+    plafond: int | None
+    passe: str
+
+
+def _libelle_fenetre(jours: int | None) -> str:
+    """Suffixe de PASSE d'une étendue : F30 pour 30 jours, FMAX sans limite."""
+    return "FMAX" if jours is None else f"F{jours}"
+
+
+def rangs_de(niveaux: Sequence[Niveau], plafond_etendue: int | None = None) -> list[Rang]:
+    """Déplie les niveaux en rangs (un par étendue) en cumulant les preuves.
+
+    Exemple : N4_RELATION avec étendues (30, 90, None) donne trois rangs,
+    N4_RELATION_F30, N4_RELATION_F90 et N4_RELATION_FMAX.
+    """
+    rangs: list[Rang] = []
+    preuves: list[str] = []
+    for niveau in niveaux:
+        if niveau.preuve not in preuves:
+            preuves.append(niveau.preuve)
+        for jours in niveau.etendues_jours:
+            plafonds = [p for p in (jours, plafond_etendue) if p is not None]
+            passe = niveau.nom if len(niveau.etendues_jours) == 1 else f"{niveau.nom}_{_libelle_fenetre(jours)}"
+            rangs.append(Rang(niveau, tuple(preuves), min(plafonds) if plafonds else None, passe))
+    return rangs
+
+
+def _table_partenaires(paires: Sequence[tuple[str, str]] | None) -> dict[str, set[str]]:
+    """{acte: {actes en relation}} à partir de paires (acte_1, acte_2), symétrique.
+
+    Les paires avec un acte vide sont ignorées.
+    """
+    partenaires: dict[str, set[str]] = {}
+    for acte_1, acte_2 in paires or ():
+        if acte_1 and acte_2:
+            partenaires.setdefault(acte_1, set()).add(acte_2)
+            partenaires.setdefault(acte_2, set()).add(acte_1)
+    return partenaires
+
+
+class _Perimetre:
+    """Les écritures d'un périmètre et leurs preuves, indexées une fois."""
+
+    def __init__(
+        self,
+        montants: Sequence[int],
+        jours: Sequence[int],
+        actes: Sequence[str],
+        cles: Mapping[str, Sequence[str]],
+        partenaires: dict[str, set[str]],
+    ) -> None:
+        self.montants, self.jours, self.actes = montants, jours, actes
+        self.cles = cles
+        self.partenaires = partenaires
+        self.debit = [m > 0 for m in montants]  # comme pour les relations : zéro compte en crédit
+        # nombre d'écritures du périmètre qui portent chaque valeur (test de clé grossière)
+        self.nb_par_valeur = {k: Counter(v for v in valeurs if v) for k, valeurs in cles.items()}
+        self.nb_par_acte = Counter(a for a in actes if a)
+
+    def cle(self, preuve: str, i: int) -> str:
+        """Valeur de la clé ``preuve`` pour l'écriture i ("" si absente)."""
+        valeurs = self.cles.get(preuve)
+        return valeurs[i] if valeurs is not None else ""
+
+    def en_relation(self, i: int, j: int) -> bool:
+        """Les écritures i et j sont-elles liées par la table de relations (signes opposés) ?"""
+        return self.debit[i] != self.debit[j] and self.actes[j] in self.partenaires.get(self.actes[i], ())
+
+    def lies(self, i: int, j: int, preuves: Sequence[str]) -> bool:
+        """Les écritures i et j sont-elles liées par l'une des ``preuves`` ?"""
+        for preuve in preuves:
+            if preuve == PREUVE_RELATION:
+                if self.en_relation(i, j):
+                    return True
+            else:
+                valeur = self.cle(preuve, i)
+                if valeur and valeur == self.cle(preuve, j):
+                    return True
+        return False
+
+    def cle_jumeau(self, i: int) -> tuple[object, ...]:
+        """Deux écritures de même clé jumeau sont interchangeables (seule la date diffère)."""
+        return (self.montants[i], self.actes[i], *(self.cle(k, i) for k in sorted(self.cles)))
+
+    def composantes(self, ecritures: Sequence[int], preuves: Sequence[str]) -> list[list[int]]:
+        """Composantes connexes (2 écritures ou plus) du graphe des preuves.
+
+        Union-find sur les valeurs de clé et sur les classes (acte, signe) : linéaire
+        en nombre d'écritures. Un paquet ne traverse jamais deux composantes.
+        """
+        parent = {i: i for i in ecritures}
+
+        def racine(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        def unir(i: int, j: int) -> None:
+            ri, rj = racine(i), racine(j)
+            if ri != rj:
+                parent[ri] = rj
+
+        for preuve in preuves:
+            if preuve == PREUVE_RELATION:
+                # un représentant par classe (acte, signe) ; les classes en relation sont unies
+                premier: dict[tuple[str, bool], int] = {}
+                for i in ecritures:
+                    if self.actes[i] in self.partenaires:
+                        premier.setdefault((self.actes[i], self.debit[i]), i)
+                for (acte, debit), i in premier.items():
+                    for autre in self.partenaires[acte]:
+                        j = premier.get((autre, not debit))
+                        if j is not None:
+                            unir(i, j)
+                for i in ecritures:
+                    j = premier.get((self.actes[i], self.debit[i]))
+                    if j is not None and self._a_contrepartie(i, premier):
+                        unir(i, j)
+            else:
+                porteur: dict[str, int] = {}
+                for i in ecritures:
+                    valeur = self.cle(preuve, i)
+                    if valeur:
+                        unir(i, porteur.setdefault(valeur, i))
+        groupes: dict[int, list[int]] = {}
+        for i in ecritures:
+            groupes.setdefault(racine(i), []).append(i)
+        return [membres for membres in groupes.values() if len(membres) >= 2]
+
+    def _a_contrepartie(self, i: int, premier: dict[tuple[str, bool], int]) -> bool:
+        """Existe-t-il une classe (acte en relation, signe opposé) pour l'écriture i ?"""
+        return any((autre, not self.debit[i]) in premier for autre in self.partenaires.get(self.actes[i], ()))
+
+
+@dataclass
+class _Modele:
+    model: cp_model.CpModel
+    x: dict[int, cp_model.IntVar]  # écriture -> « dans le paquet »
+    rang: dict[int, cp_model.IntVar]  # indice de rang -> « le paquet a ce rang »
+    taille: Any
+    premier_jour: cp_model.IntVar
+    dernier_jour: cp_model.IntVar
+    objectif: Any
+
+
+def _construire_modele(
+    p: _Perimetre,
+    ecritures: Sequence[int],
+    rangs: Sequence[Rang],
+    tolerance: int,
+    rang_max: int | None = None,
+) -> _Modele:
+    """Modèle CP-SAT d'UN paquet valide parmi ``ecritures``, de rang ``rang_max`` ou meilleur.
+
+    Contraintes : somme dans la tolérance, au moins un débit et un crédit, 2 écritures
+    ou plus, taille et étendue dans les limites du rang, chaque membre lié à un autre
+    membre par une preuve du rang. Le lien « le membre i a un partenaire » est encodé
+    par valeur de clé et par classe (acte, signe), pas par paire d'écritures : une
+    clé portée par des milliers d'écritures reste un petit modèle.
+
+    L'ordre de création des variables et contraintes est stable : sous limite de
+    temps, CP-SAT peut renvoyer une autre solution pour un modèle écrit autrement.
+    """
+    model = cp_model.CpModel()
+    x = {i: model.NewBoolVar(f"x{i}") for i in ecritures}
+    somme = sum(p.montants[i] * x[i] for i in ecritures)
+    model.Add(somme <= tolerance)
+    model.Add(somme >= -tolerance)
+    taille = sum(x.values())
+    model.Add(taille >= 2)
+    model.Add(sum(x[i] for i in ecritures if p.montants[i] > 0) >= 1)
+    model.Add(sum(x[i] for i in ecritures if p.montants[i] < 0) >= 1)
+
+    jours = [p.jours[i] for i in ecritures]
+    jmin, jmax = min(jours), max(jours)
+    premier_jour = model.NewIntVar(jmin, jmax, "premier_jour")
+    dernier_jour = model.NewIntVar(jmin, jmax, "dernier_jour")
+    for i in ecritures:
+        model.Add(premier_jour <= p.jours[i]).OnlyEnforceIf(x[i])
+        model.Add(dernier_jour >= p.jours[i]).OnlyEnforceIf(x[i])
+
+    admis = list(range(len(rangs) if rang_max is None else rang_max + 1))
+    rang = {k: model.NewBoolVar(f"rang{k}") for k in admis}
+    model.AddExactlyOne(rang.values())
+    model.Add(taille <= max(rangs[k].niveau.taille_max for k in admis))
+    for k in admis:
+        model.Add(taille <= rangs[k].niveau.taille_max).OnlyEnforceIf(rang[k])
+        if rangs[k].plafond is not None:
+            model.Add(dernier_jour - premier_jour <= rangs[k].plafond).OnlyEnforceIf(rang[k])
+
+    # Liens. lien_cle[(clé, valeur)] => au moins 2 membres portent cette valeur.
+    # lien_acte[(acte, débit)] => au moins 1 membre a cet acte et ce signe.
+    preuves = {preuve for k in admis for preuve in rangs[k].preuves}
+    lien_cle: dict[tuple[str, str], cp_model.IntVar] = {}
+    for preuve in sorted(preuves - {PREUVE_RELATION}):
+        porteurs: dict[str, list[int]] = {}
+        for i in ecritures:
+            valeur = p.cle(preuve, i)
+            if valeur:
+                porteurs.setdefault(valeur, []).append(i)
+        for valeur, membres in porteurs.items():
+            if len(membres) >= 2:
+                lien = model.NewBoolVar(f"cle_{preuve}")
+                model.Add(sum(x[i] for i in membres) >= 2).OnlyEnforceIf(lien)
+                lien_cle[(preuve, valeur)] = lien
+    lien_acte: dict[tuple[str, bool], cp_model.IntVar] = {}
+    if PREUVE_RELATION in preuves and p.partenaires:
+        classes: dict[tuple[str, bool], list[int]] = {}
+        for i in ecritures:
+            if p.actes[i] in p.partenaires:
+                classes.setdefault((p.actes[i], p.debit[i]), []).append(i)
+        for classe, membres in classes.items():
+            lien = model.NewBoolVar("acte")
+            model.Add(sum(x[i] for i in membres) >= 1).OnlyEnforceIf(lien)
+            lien_acte[classe] = lien
+
+    # Un littéral par jeu de preuves distinct (« palier ») ; les rangs d'un niveau le partagent.
+    paliers: dict[tuple[str, ...], list[cp_model.IntVar]] = {}
+    for k in admis:
+        paliers.setdefault(rangs[k].preuves, []).append(rang[k])
+    for preuves_palier, litteraux in paliers.items():
+        if len(litteraux) == 1:
+            palier = litteraux[0]
+        else:
+            palier = model.NewBoolVar("palier")
+            model.Add(sum(litteraux) == palier)
+        for i in ecritures:
+            liens = []
+            for preuve in preuves_palier:
+                if preuve == PREUVE_RELATION:
+                    for autre in sorted(p.partenaires.get(p.actes[i], ())):
+                        en_relation = lien_acte.get((autre, not p.debit[i]))
+                        if en_relation is not None:
+                            liens.append(en_relation)
+                else:
+                    partage = lien_cle.get((preuve, p.cle(preuve, i)))
+                    if partage is not None:
+                        liens.append(partage)
+            if liens:
+                model.AddBoolOr(liens).OnlyEnforceIf([x[i], palier])
+            else:
+                model.AddImplication(palier, x[i].Not())
+
+    # Poids dominants : objectif lexicographique (rang, taille, étendue).
+    poids_taille = jmax - jmin + 1  # > toute étendue
+    poids_rang = (max(r.niveau.taille_max for r in rangs) + 1) * poids_taille  # > taille*poids + étendue
+    objectif = sum(k * rang[k] for k in admis) * poids_rang + taille * poids_taille + (dernier_jour - premier_jour)
+    return _Modele(model, x, rang, taille, premier_jour, dernier_jour, objectif)
+
+
+def _solveur(params: ParametresMoteur) -> cp_model.CpSolver:
+    """Solveur CP-SAT avec la limite de temps d'une résolution, les workers et la graine."""
+    solveur = cp_model.CpSolver()
+    solveur.parameters.max_time_in_seconds = float(params.temps_par_resolution_s)
+    solveur.parameters.num_workers = int(params.num_workers)
+    solveur.parameters.random_seed = int(params.seed)
+    solveur.parameters.log_search_progress = bool(params.log_search_progress)
+    return solveur
+
+
+def _meilleur_paquet(
+    p: _Perimetre, ecritures: list[int], rangs: Sequence[Rang], params: ParametresMoteur
+) -> tuple[list[int] | None, int, str]:
+    """Le paquet le plus petit dans l'ordre (rang, taille, étendue) : (membres, rang, statut).
+
+    Renvoie (None, -1, statut) quand il n'y en a pas (ou aucun trouvé dans le délai).
+    """
+    m = _construire_modele(p, ecritures, rangs, params.tolerance)
+    m.model.Minimize(m.objectif)
+    solveur = _solveur(params)
+    statut = solveur.Solve(m.model)
+    nom = solveur.StatusName(statut)
+    if statut not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None, -1, nom
+    membres = [i for i in ecritures if solveur.Value(m.x[i])]
+    k = next(k for k, litteral in m.rang.items() if solveur.Value(litteral))
+    return membres, k, nom
+
+
+def _a_une_alternative(
+    p: _Perimetre,
+    reserve: list[int],
+    paquet: list[int],
+    k: int,
+    rangs: Sequence[Rang],
+    params: ParametresMoteur,
+) -> bool:
+    """Existe-t-il un autre paquet valide de rang <= k, pas plus grand, qui partage une écriture ?
+
+    Inconnu (limite de temps atteinte) compte comme oui, par prudence. Sur un niveau
+    à échéances interchangeables, une alternative qui ne fait qu'échanger des écritures
+    jumelles ne compte pas.
+    """
+    m = _construire_modele(p, reserve, rangs, params.tolerance, rang_max=k)
+    x, dans_paquet = m.x, set(paquet)
+    m.model.Add(sum(x[i] for i in paquet) >= 1)
+    m.model.Add(sum(1 - x[i] for i in paquet) + sum(x[i] for i in reserve if i not in dans_paquet) >= 1)
+    m.model.Add(m.taille <= len(paquet))
+    if rangs[k].niveau.echeances_interchangeables:
+        # L'alternative doit utiliser une autre classe de jumeaux, ou un autre nombre
+        # d'écritures d'une classe du paquet.
+        classes: dict[tuple[object, ...], list[int]] = {}
+        for i in reserve:
+            classes.setdefault(p.cle_jumeau(i), []).append(i)
+        classes_paquet = {p.cle_jumeau(i) for i in paquet}
+        differences = []
+        hors_paquet = [x[i] for cle, membres in classes.items() if cle not in classes_paquet for i in membres]
+        if hors_paquet:
+            utilise_autre = m.model.NewBoolVar("autre_classe")
+            m.model.Add(sum(hors_paquet) >= 1).OnlyEnforceIf(utilise_autre)
+            differences.append(utilise_autre)
+        for cle in sorted(classes_paquet, key=repr):
+            nombre = sum(1 for i in paquet if p.cle_jumeau(i) == cle)
+            change = m.model.NewBoolVar("nombre")
+            m.model.Add(sum(x[i] for i in classes[cle]) != nombre).OnlyEnforceIf(change)
+            differences.append(change)
+        m.model.AddBoolOr(differences)
+    return _solveur(params).Solve(m.model) != cp_model.INFEASIBLE
+
+
+def _est_connexe(p: _Perimetre, membres: list[int], preuves: Sequence[str]) -> bool:
+    """Le paquet forme-t-il un seul bloc relié (parcours en profondeur) ?"""
+    vus, pile = {membres[0]}, [membres[0]]
+    while pile:
+        i = pile.pop()
+        for j in membres:
+            if j not in vus and p.lies(i, j, preuves):
+                vus.add(j)
+                pile.append(j)
+    return len(vus) == len(membres)
+
+
+def _valeurs_partagees(p: _Perimetre, membres: list[int], preuve: str) -> list[str]:
+    """Valeurs de la clé ``preuve`` portées par au moins 2 membres, triées."""
+    nombres = Counter(p.cle(preuve, i) for i in membres)
+    return sorted(v for v, n in nombres.items() if v and n >= 2)
+
+
+def _liens_relation(p: _Perimetre, membres: list[int]) -> list[tuple[str, str]]:
+    """Paires d'actes (acte débit, acte crédit) qui relient des membres, triées."""
+    return sorted({(p.actes[i], p.actes[j]) for i in membres for j in membres if p.debit[i] and p.en_relation(i, j)})
+
+
+def _est_grossier(p: _Perimetre, membres: list[int], preuves: Sequence[str], params: ParametresMoteur) -> bool:
+    """Longue étendue, et tous les liens du paquet sont grossiers : une valeur de clé, ou
+    les actes d'une relation, portés par plus de ``grossier_max_ecritures`` écritures."""
+    limite = params.grossier_ecart_jours
+    if limite is None:
+        return False
+    etendue = max(p.jours[i] for i in membres) - min(p.jours[i] for i in membres)
+    if etendue <= limite:
+        return False
+    seuil = params.grossier_max_ecritures
+    liens = 0
+    for preuve in preuves:
+        if preuve == PREUVE_RELATION:
+            for acte_debit, acte_credit in _liens_relation(p, membres):
+                if p.nb_par_acte[acte_debit] <= seuil and p.nb_par_acte[acte_credit] <= seuil:
+                    return False  # une relation précise
+                liens += 1
+        else:
+            for valeur in _valeurs_partagees(p, membres, preuve):
+                if p.nb_par_valeur[preuve][valeur] <= seuil:
+                    return False  # une clé précise
+                liens += 1
+    return liens > 0
+
+
+def _texte_preuve(p: _Perimetre, membres: list[int], preuves: Sequence[str], libelles: Mapping[str, str]) -> str:
+    """Texte PREUVE : ``colonne=valeur`` pour chaque clé partagée, puis les relations.
+
+    Exemple : ``code_hist=H7 ; ref_ext=X9 ; relation=fac12/enc40``.
+    """
+    parties = []
+    for preuve in preuves:
+        if preuve == PREUVE_RELATION:
+            valeurs = [f"{a}/{b}" for a, b in _liens_relation(p, membres)]
+        else:
+            valeurs = _valeurs_partagees(p, membres, preuve)
+        if valeurs:
+            texte = ", ".join(valeurs[:_VALEURS_PREUVE]) + (", ..." if len(valeurs) > _VALEURS_PREUVE else "")
+            parties.append(f"{libelles.get(preuve, preuve)}={texte}")
+    return " ; ".join(parties)
+
+
+def _tranches(ecritures: list[int], jours: Sequence[int], limite: int) -> list[list[int]]:
+    """Tranches de dates d'au plus ``limite`` écritures, qui se chevauchent de moitié."""
+    if len(ecritures) <= limite:
+        return [ecritures]
+    ordonnees = sorted(ecritures, key=lambda i: (jours[i], i))
+    pas = max(1, limite // 2)
+    return [ordonnees[debut : debut + limite] for debut in range(0, len(ordonnees) - pas, pas)]
+
+
+def lettrer_perimetre(
+    montants: Sequence[int],
+    jours: Sequence[int],
+    actes: Sequence[str],
+    cles: Mapping[str, Sequence[str]],
+    paires_relation: Sequence[tuple[str, str]],
+    params: ParametresMoteur,
+    echeance: float,
+) -> ResultatPerimetre:
+    """Lettre un périmètre niveau par niveau (cœur du moteur, sans Spark ni pandas).
+
+    Args:
+        montants: montants signés en centimes (débit > 0, crédit < 0).
+        jours: dates comptables en jours.
+        actes: codes d'acte normalisés ("" si inconnu).
+        cles: valeurs de chaque clé de preuve ("" si vide), par nom de clé.
+        paires_relation: paires d'actes de la table de relations pour ce compte.
+        params: paramètres ; ``params.niveaux`` dans l'ordre de priorité.
+        echeance: valeur de ``time.time()`` après laquelle aucun nouveau paquet n'est cherché.
+
+    Returns:
+        Les paquets trouvés (positions dans les entrées) et l'indicateur de budget épuisé.
+    """
+    p = _Perimetre(montants, jours, actes, cles, _table_partenaires(paires_relation))
+    rangs = rangs_de(params.niveaux, params.plafond_etendue)
+    toutes_preuves = rangs[-1].preuves if rangs else ()
+    libelles = dict(params.libelles)
+    restantes = set(range(len(montants)))
+    resultat = ResultatPerimetre()
+
+    def budget_epuise() -> bool:
+        return time.time() > echeance or len(resultat.paquets) >= params.max_paquets
+
+    def extraire(candidates: list[int]) -> bool:
+        """Paquets d'une composante, du meilleur au moins bon. True si le budget est épuisé."""
+        contestees: dict[int, list[int]] = {}  # rang -> membres de ses paquets ambigus
+        while len(candidates) >= 2:
+            if budget_epuise():
+                return True
+            if not any(montants[i] > 0 for i in candidates) or not any(montants[i] < 0 for i in candidates):
+                return False
+            membres, k, statut = _meilleur_paquet(p, candidates, rangs, params)
+            if membres is None:
+                return False
+            dans_candidates = set(candidates)
+            reserve = candidates + [i for i in contestees.get(k, ()) if i not in dans_candidates]
+            ambigu = _a_une_alternative(p, reserve, membres, k, rangs, params)
+            if ambigu:
+                contestees.setdefault(k, []).extend(membres)
+            rang = rangs[k]
+            alertes = []
+            if params.cle_conflit and len({p.cle(params.cle_conflit, i) for i in membres} - {""}) > 1:
+                alertes.append(MOTIF_CONFLIT_CODE)
+            if _est_grossier(p, membres, toutes_preuves, params):
+                alertes.append(MOTIF_CLE_GROSSIERE)
+            if not _est_connexe(p, membres, toutes_preuves):
+                alertes.append(MOTIF_NON_CONNEXE)
+            resultat.paquets.append(
+                Paquet(
+                    membres,
+                    statut,
+                    BASE_RELATION if rang.niveau.preuve == PREUVE_RELATION else BASE_CLE,
+                    CONF_AMBIGU if ambigu else CONF_UNIVOQUE,
+                    rang.passe,
+                    _texte_preuve(p, membres, toutes_preuves, libelles),
+                    tuple(alertes),
+                )
+            )
+            restantes.difference_update(membres)
+            candidates = [i for i in candidates if i in restantes]
+        return False
+
+    for composante in p.composantes(sorted(restantes), toutes_preuves):
+        for tranche in _tranches(composante, jours, params.max_entrees_par_modele):
+            for candidates in p.composantes([i for i in tranche if i in restantes], toutes_preuves):
+                if extraire(candidates):
+                    resultat.budget_depasse = True
+                    return resultat
+    return resultat
+
+
+# =============================================================================
+# 4. RÉSOLUTION D'UN PÉRIMÈTRE (pandas -> pandas : corps de la UDF)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class ParametresExecuteur:
+    """La partie de la configuration lue par les exécuteurs (petite, sérialisable)."""
+
+    idx_col: str
+    amount_col: str
+    account_type_col: str
+    category_type_col: str
+    scale: int
+    tolerance: float
+    num_workers: int
+    seed: int
+    max_model_size: int
+    log_search_progress: bool
+    router_non_prouves: bool
+    router_ambigus: bool
+    ecart_max_jours: int | None
+    temps_par_resolution_s: float
+    budget_groupe_s: float | None
+    max_paquets_par_groupe: int
+    max_entrees_par_modele: int
+    r3_scope: tuple[tuple[tuple[str, ...], str], ...]
+    max_ecart_jours_r3: int
+    niveaux: tuple[Niveau, ...]
+    cles_preuve: tuple[tuple[str, str], ...]  # (clé, nom de colonne dans la table source)
+    cle_conflit: str | None
+    grossier_max_ecritures: int
+    grossier_ecart_jours: int | None
+    cles_relations: tuple[str, ...] = ()  # colonnes du compte présentes dans la table de relations
+
+    @classmethod
+    def depuis_config(cls, cfg: PipelineConfig, cles_relations: Sequence[str] = ()) -> ParametresExecuteur:
+        """Extrait de la configuration ce dont la UDF a besoin."""
+        return cls(
+            idx_col=cfg.idx_col,
+            amount_col=cfg.amount_col,
+            account_type_col=cfg.account_type_col,
+            category_type_col=cfg.category_type_col,
+            scale=cfg.scale,
+            tolerance=cfg.tolerance,
+            num_workers=cfg.num_workers_cpsat,
+            seed=cfg.seed_cpsat,
+            max_model_size=cfg.max_model_size,
+            log_search_progress=cfg.log_search_progress,
+            router_non_prouves=cfg.router_non_prouves,
+            router_ambigus=cfg.router_ambigus,
+            ecart_max_jours=cfg.ecart_max_jours,
+            temps_par_resolution_s=cfg.temps_par_resolution_s,
+            budget_groupe_s=cfg.budget_groupe_s,
+            max_paquets_par_groupe=cfg.max_paquets_par_groupe,
+            max_entrees_par_modele=cfg.max_entrees_par_modele,
+            r3_scope=tuple((tuple(str(t) for t in types), str(cat)) for types, cat in cfg.r3_scope),
+            max_ecart_jours_r3=cfg.max_ecart_jours,
+            niveaux=tuple(cfg.niveaux),
+            cles_preuve=tuple((cle, cfg.colonne_de(cle)) for cle in cfg.cles_preuve),
+            cle_conflit=cfg.cle_conflit,
+            grossier_max_ecritures=cfg.cle_grossiere_max_ecritures,
+            grossier_ecart_jours=cfg.cle_grossiere_ecart_jours,
+            cles_relations=tuple(cles_relations),
+        )
+
+    @property
+    def tolerance_centimes(self) -> int:
+        return int(round(self.tolerance * self.scale))
+
+    def parametres_moteur(self, plafond_etendue: int | None) -> ParametresMoteur:
+        """Paramètres du moteur pour un périmètre, avec son plafond d'étendue."""
+        return ParametresMoteur(
+            niveaux=self.niveaux,
+            tolerance=self.tolerance_centimes,
+            plafond_etendue=plafond_etendue,
+            cle_conflit=self.cle_conflit,
+            grossier_max_ecritures=self.grossier_max_ecritures,
+            grossier_ecart_jours=self.grossier_ecart_jours,
+            libelles=self.cles_preuve,  # PREUVE affiche les noms de colonnes du client
+            temps_par_resolution_s=self.temps_par_resolution_s,
+            num_workers=self.num_workers,
+            seed=self.seed,
+            log_search_progress=self.log_search_progress,
+            max_paquets=self.max_paquets_par_groupe,
+            max_entrees_par_modele=self.max_entrees_par_modele,
+        )
+
+
+def id_paquet(premier_idx: int, idx_membres: Sequence[int]) -> str:
+    """ID_LETTRAGE : ``LTR_`` + 14 chiffres, SHA-1 du premier identifiant du périmètre et
+    de tous les membres. Déterministe d'un run, d'une machine et d'un processus à l'autre."""
+    cle = f"{premier_idx}|" + ",".join(str(v) for v in sorted(idx_membres))
+    empreinte = hashlib.sha1(cle.encode(), usedforsecurity=False).hexdigest()
+    return f"LTR_{int(empreinte[:15], 16) % 10**14:014d}"
+
+
+class _SortieGroupe:
+    """Colonnes de résultat par écriture, remplies paquet par paquet."""
+
+    def __init__(self, idx: np.ndarray, pe: ParametresExecuteur) -> None:
+        n = len(idx)
+        self.idx, self.pe = idx, pe
+        self.source = [SRC_RESIDUEL] * n
+        self.id: list[str | None] = [None] * n
+        self.statut: list[str | None] = [None] * n
+        self.base: list[str | None] = [None] * n
+        self.confiance: list[str | None] = [None] * n
+        self.passe: list[str | None] = [None] * n
+        self.taille: list[int | None] = [None] * n
+        self.preuve: list[str | None] = [None] * n
+        self.motif: list[str | None] = [None] * n
+
+    def motifs_revue(self, statut: str, confiance: str, alertes: Sequence[str]) -> list[str]:
+        """Motifs de revue : non prouvé, ambigu (selon la configuration), alertes du moteur."""
+        motifs = []
+        if self.pe.router_non_prouves and statut not in STATUTS_PROUVES:
+            motifs.append(MOTIF_NON_PROUVE)
+        if self.pe.router_ambigus and confiance == CONF_AMBIGU:
+            motifs.append(MOTIF_AMBIGU)
+        motifs.extend(alertes)
+        return motifs
+
+    def ajouter_paquet(self, membres: Sequence[int], pid: str, paquet: Paquet) -> None:
+        """Enregistre un paquet : CP_SAT, ou A_REVOIR avec ses motifs."""
+        motifs = self.motifs_revue(paquet.statut, paquet.confiance, paquet.alertes)
+        source, motif = (SRC_A_REVOIR, "+".join(motifs)) if motifs else (SRC_CP_SAT, None)
+        for i in membres:
+            self.source[i], self.id[i], self.statut[i] = source, pid, paquet.statut
+            self.base[i], self.confiance[i], self.passe[i] = paquet.base, paquet.confiance, paquet.passe
+            self.taille[i] = len(membres)
+            self.preuve[i] = paquet.preuve or None
+            self.motif[i] = motif
+
+    def vers_dataframe(self) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                self.pe.idx_col: self.idx,
+                COL_ID: pd.array(self.id, dtype="object"),
+                COL_SOURCE: pd.array(self.source, dtype="object"),
+                COL_STATUT: pd.array(self.statut, dtype="object"),
+                COL_BASE: pd.array(self.base, dtype="object"),
+                COL_CONFIANCE: pd.array(self.confiance, dtype="object"),
+                COL_PASSE: pd.array(self.passe, dtype="object"),
+                COL_TAILLE: pd.array(self.taille, dtype="Int32"),
+                COL_PREUVE: pd.array(self.preuve, dtype="object"),
+                COL_MOTIF: pd.array(self.motif, dtype="object"),
+            }
+        )
+
+
+def _plafond_etendue(groupe: pd.DataFrame, pe: ParametresExecuteur) -> int | None:
+    """Plus petite limite d'étendue applicable : globale, et R3 si le périmètre touche R3."""
+    plafonds = [pe.ecart_max_jours]
+    colonnes = groupe.columns
+    if pe.r3_scope and pe.account_type_col in colonnes and pe.category_type_col in colonnes:
+        types_compte = groupe[pe.account_type_col].astype(str).values
+        categories = groupe[pe.category_type_col].astype(str).values
+        dans_r3 = any(
+            (np.isin(types_compte, list(types)) & (categories == categorie)).any() for types, categorie in pe.r3_scope
+        )
+        if dans_r3:
+            plafonds.append(pe.max_ecart_jours_r3)
+    valeurs = [p for p in plafonds if p is not None]
+    return min(valeurs) if valeurs else None
+
+
+def resoudre_groupe(
+    groupe: pd.DataFrame,
+    pe: ParametresExecuteur,
+    relations: Mapping[tuple[str, ...], Sequence[tuple[str, str]]] | None = None,
+) -> pd.DataFrame:
+    """Lettre toutes les écritures d'un périmètre (corps de la UDF, testable sans Spark).
+
+    Colonnes attendues : identifiant, montant ; facultatives : ``_timeout_s``, ``_jour``,
+    ``_acte_norm``, colonnes R3 et clés de preuve ``_cle_<clé>``.
+
+    Résultat par écriture :
+      - singleton, ou périmètre plus grand que max_model_size : NON_TRAITE ;
+      - que des débits, ou que des crédits : RESIDUEL ;
+      - sinon : paquets CP_SAT / A_REVOIR niveau par niveau, le reste RESIDUEL.
+    """
+    # Spark ne garantit pas l'ordre des lignes d'un groupe après le shuffle. Les positions
+    # départagent les égalités et le premier identifiant entre dans ID_LETTRAGE : trier
+    # par identifiant rend le résultat indépendant de cet ordre.
+    groupe = groupe.sort_values(pe.idx_col, kind="stable").reset_index(drop=True)
+    idx = groupe[pe.idx_col].to_numpy()
+    montants = groupe[pe.amount_col].to_numpy(dtype=np.float64)
+    n = len(montants)
+    sortie = _SortieGroupe(idx, pe)
+
+    if n == 1 or n > pe.max_model_size:
+        sortie.source = [SRC_NON_TRAITE] * n
+        return sortie.vers_dataframe()
+    if not np.any(montants > 0) or not np.any(montants < 0):
+        return sortie.vers_dataframe()
+
+    colonnes = groupe.columns
+    delai = int(groupe[COL_TIMEOUT].iloc[0]) if COL_TIMEOUT in colonnes else _DELAI_DEFAUT_S
+    actes = ["" if a is None else str(a) for a in groupe[COL_ACTE].values] if COL_ACTE in colonnes else [""] * n
+    jours = groupe[COL_JOUR].values.astype(np.int64).tolist() if COL_JOUR in colonnes else [0] * n
+    paires: Sequence[tuple[str, str]] = []
+    if relations:
+        compte = tuple(str(groupe[k].iloc[0]).strip() if k in colonnes else "" for k in pe.cles_relations)
+        paires = relations.get(compte, [])
+    cles: dict[str, list[str]] = {}
+    for cle, _ in pe.cles_preuve:
+        colonne = PREFIXE_CLE + cle
+        if colonne in colonnes:  # absente : la colonne manque dans la table source
+            cles[cle] = ["" if pd.isna(v) else str(v).strip() for v in groupe[colonne].values]
+        else:
+            cles[cle] = [""] * n
+
+    centimes = [int(round(m * pe.scale)) for m in montants]
+    budget = pe.budget_groupe_s or _FACTEUR_BUDGET * delai
+    resultat = lettrer_perimetre(
+        centimes,
+        jours,
+        actes,
+        cles,
+        paires,
+        pe.parametres_moteur(_plafond_etendue(groupe, pe)),
+        time.time() + budget,
+    )
+    premier_idx = int(idx[0])
+    for paquet in resultat.paquets:
+        pid = id_paquet(premier_idx, [int(idx[i]) for i in paquet.membres])
+        sortie.ajouter_paquet(paquet.membres, pid, paquet)
+    if resultat.budget_depasse:  # les écritures restantes n'ont pas toutes été examinées
+        for i in range(n):
+            if sortie.id[i] is None:
+                sortie.statut[i] = STATUT_BUDGET
+    return sortie.vers_dataframe()
+
+
+# =============================================================================
+# 5. SPARK — chargement et nettoyage
+# =============================================================================
+# Spark 4 et les runtimes Databricks récents activent le mode ANSI : un cast simple
+# d'une chaîne mal formée arrête le job. Toute conversion d'une colonne brute passe
+# donc par try_cast (Spark >= 3.2), qui renvoie null.
+
+
+def _sql_nom(nom: str) -> str:
+    """Nom de colonne protégé pour une expression SQL."""
+    return "`" + nom.replace("`", "``") + "`"
+
+
+def _try_cast(nom: str, type_sql: str) -> Column:
+    """``try_cast(nom AS type)`` : null si la valeur n'est pas convertible."""
+    return F.expr(f"try_cast({_sql_nom(nom)} AS {type_sql})")
+
+
+def _lire_montant(nom: str) -> Column:
+    """Montant en double : ``"1 234,56"`` -> 1234.56 ; null si illisible."""
+    texte = f"regexp_replace(regexp_replace(cast({_sql_nom(nom)} AS STRING), ',', '.'), ' ', '')"
+    return F.expr(f"try_cast({texte} AS DOUBLE)")
+
+
+def _lire_date(nom: str) -> Column:
+    """Date depuis une colonne date, timestamp ou chaîne ``yyyy-MM-dd[...]`` ; null si mal formée."""
+    return _try_cast(nom, "DATE")
+
+
+def normaliser_acte(colonne: Column, motif_prefixe: str | None = None) -> Column:
+    """Code d'acte normalisé : sans espaces, préfixe configuré retiré, minuscules, "" si null.
+
+    La même normalisation s'applique à la table source et à la table de relations.
+    """
+    valeur = F.trim(colonne.cast("string"))
+    if motif_prefixe:
+        valeur = F.regexp_replace(valeur, motif_prefixe, "")
+    return F.coalesce(F.lower(F.trim(valeur)), F.lit(""))
+
+
+def charger_et_nettoyer(spark: SparkSession, cfg: PipelineConfig) -> tuple[DataFrame, int]:
+    """Étape 1 : charge la table source, la nettoie, ajoute les colonnes techniques. En cache.
+
+    Nettoyage (une valeur mal formée n'arrête jamais le job) :
+      - montant : ``"1 234,56"`` -> 1234.56 ; illisible ou null -> 0.0 (comportement
+        historique : l'écriture ne pèse rien ; le nombre est journalisé) ;
+      - date comptable : mal formée -> null, donc jour 0 et hors période exclue ;
+      - code des lettrages passés : sans espaces, null -> "".
+
+    Colonnes techniques : identifiant (si absent), ``_jour``, ``_acte_norm``.
+
+    Returns:
+        (dataframe, nombre d'écritures)
+    """
+    log.info(f"Chargement : {cfg.input_table}")
+    df = spark.table(cfg.input_table)
+
+    montant_illisible = cfg.amount_col in df.columns
+    if montant_illisible:
+        lu = _lire_montant(cfg.amount_col)
+        df = df.withColumn("_montant_illisible", F.col(cfg.amount_col).isNotNull() & lu.isNull()).withColumn(
+            cfg.amount_col, F.coalesce(lu, F.lit(0.0))
+        )
+    if cfg.matching_key_col in df.columns:
+        df = df.withColumn(
+            cfg.matching_key_col, F.coalesce(F.trim(F.col(cfg.matching_key_col).cast("string")), F.lit(""))
+        )
+
+    df = _appliquer_exclusions(df, cfg, compter_illisibles=montant_illisible)
+
+    if cfg.idx_col not in df.columns:
+        df = df.withColumn(cfg.idx_col, F.monotonically_increasing_id())
+    if COL_JOUR not in df.columns:
+        if cfg.posting_date_col in df.columns:
+            jours = F.datediff(_lire_date(cfg.posting_date_col), F.lit("1970-01-01").cast("date"))
+            df = df.withColumn(COL_JOUR, F.coalesce(jours, F.lit(0)).cast("long"))
+        else:
+            df = df.withColumn(COL_JOUR, F.lit(0).cast("long"))
+    if COL_ACTE not in df.columns:
+        if cfg.acte_col in df.columns:
+            df = df.withColumn(COL_ACTE, normaliser_acte(F.col(cfg.acte_col), cfg.acte_prefix_pattern))
+        else:
+            df = df.withColumn(COL_ACTE, F.lit(""))
+
+    df = df.cache()
+    n = df.count()
+    log.info(f"  {n:,} écritures après nettoyage")
+    return df, n
+
+
+def _appliquer_exclusions(df: DataFrame, cfg: PipelineConfig, compter_illisibles: bool) -> DataFrame:
+    """Applique les exclusions et compte celles de chaque règle en UNE passe.
+
+    Chaque règle est une condition de CONSERVATION ; comme un filter() Spark, une
+    condition nulle exclut la ligne. La règle k compte les lignes qu'elle exclut parmi
+    celles gardées par les règles précédentes.
+    """
+    regles: list[tuple[str, Column]] = []
+    if cfg.excluded_clearing_status is not None and cfg.clearing_status_col in df.columns:
+        statut = F.col(cfg.clearing_status_col)
+        regles.append(
+            ("statut de compensation exclu", ~(statut.isNotNull() & (statut == cfg.excluded_clearing_status)))
+        )
+    if cfg.typologies_exclues and cfg.typo_col in df.columns:
+        regles.append(("typologies exclues", ~F.col(cfg.typo_col).isin(list(cfg.typologies_exclues))))
+    if cfg.excluded_ref_prefixes and cfg.contract_ref_col in df.columns:
+        garde = reduce(
+            lambda acc, prefixe: acc & ~F.col(cfg.contract_ref_col).startswith(prefixe),
+            cfg.excluded_ref_prefixes,
+            F.lit(True),
+        )
+        regles.append(("préfixes de contrat exclus", garde))
+    if cfg.dernier_mois_debut and cfg.dernier_mois_fin and cfg.posting_date_col in df.columns:
+        jour = _lire_date(cfg.posting_date_col)
+        dans_periode = (jour >= F.lit(cfg.dernier_mois_debut)) & (jour <= F.lit(cfg.dernier_mois_fin))
+        regles.append((f"période exclue {cfg.dernier_mois_debut} -> {cfg.dernier_mois_fin}", ~dans_periode))
+
+    agregats = []
+    if compter_illisibles:
+        agregats.append(F.sum(F.col("_montant_illisible").cast("int")).alias("_illisibles"))
+    tout_garde = F.lit(True)
+    for k, (_, condition) in enumerate(regles):
+        garde = F.coalesce(condition, F.lit(False))
+        agregats.append(F.sum(F.when(tout_garde & ~garde, 1).otherwise(0)).alias(f"_exclu_{k}"))
+        tout_garde = tout_garde & garde
+
+    if agregats:
+        nombres = df.agg(*agregats).collect()[0]
+        if compter_illisibles and (nombres["_illisibles"] or 0) > 0:
+            log.warning(f"  {nombres['_illisibles']:,} montants illisibles mis à 0")
+        for k, (libelle, _) in enumerate(regles):
+            exclues = nombres[f"_exclu_{k}"] or 0
+            if exclues:
+                log.info(f"  {libelle} : {exclues:,} écritures exclues")
+    if compter_illisibles:
+        df = df.drop("_montant_illisible")
+    return df.filter(tout_garde) if regles else df
+
+
+def filtrer_comptes(df: DataFrame, cfg: PipelineConfig) -> DataFrame:
+    """Restriction de test à certains comptes (``filter_accounts``).
+
+    - dict ``{colonne: [valeurs]}`` : chaque colonne filtrée (ET) ;
+    - liste de tuples alignés sur ``account_keys`` : l'un d'eux (OU).
+    """
+    selection = cfg.filter_accounts
+    if isinstance(selection, dict):
+        for colonne, valeurs in selection.items():
+            if colonne in df.columns and valeurs:
+                df = df.filter(F.col(colonne).isin(list(valeurs)))
+        log.info(f"  Filtre comptes sur les colonnes {list(selection)}")
+    elif isinstance(selection, (list, tuple)):
+        conditions = []
+        for valeurs in selection:
+            if isinstance(valeurs, (list, tuple)) and len(valeurs) == len(cfg.account_keys):
+                parties = [F.col(k) == v for k, v in zip(cfg.account_keys, valeurs, strict=True) if k in df.columns]
+                conditions.append(reduce(lambda a, b: a & b, parties, F.lit(True)))
+        if conditions:
+            df = df.filter(reduce(lambda a, b: a | b, conditions))
+        log.info(f"  Filtre comptes : {len(selection)} périmètres ciblés")
+    return df
+
+
+# =============================================================================
+# 6. SPARK — périmètres, délais, relations
+# =============================================================================
+
+
+def classifier_groupes(df: DataFrame, cfg: PipelineConfig) -> DataFrame:
+    """Étape 2 : ajoute ``_grp_size`` (écritures du périmètre) et ``_timeout_s`` (secondes).
+
+    Le délai croît linéairement de ``timeout_min`` (2 écritures) au maximum
+    (``max_model_size`` écritures). Avec une tolérance, l'espace de recherche est plus
+    grand : le maximum devient ``timeout_max x (1 + tolerance)``. Aucune écriture n'est
+    filtrée ici : le solveur décide.
+    """
+    df = df.withColumn(COL_TAILLE_GRP, F.count("*").over(Window.partitionBy(*cfg.account_keys)))
+    delai_max = int(cfg.timeout_max * (1.0 + cfg.tolerance))
+    log.info(f"  Délai adaptatif : {cfg.timeout_min}s -> {delai_max}s")
+    pente = (delai_max - cfg.timeout_min) / max(cfg.max_model_size - 2, 1)
+    lineaire = (F.lit(cfg.timeout_min) + (F.col(COL_TAILLE_GRP) - 2) * F.lit(pente)).cast("int")
+    return df.withColumn(COL_TIMEOUT, F.least(F.lit(delai_max), F.greatest(F.lit(cfg.timeout_min), lineaire)))
+
+
+class ErreurTableRelations(RuntimeError):
+    """La table de relations est requise mais inutilisable."""
+
+
+def _lire_table_relations(spark: SparkSession, cfg: PipelineConfig) -> tuple[DataFrame, list[str]]:
+    """Table de relations avec actes normalisés (``_a1``, ``_a2``) et les clés de compte
+    qu'elle partage avec la table source. Lève ErreurTableRelations si elle est
+    illisible ou ne partage aucune clé.
+    """
+    try:
+        table = spark.table(cfg.relation_table)
+    except Exception as exc:  # table absente ou illisible
+        raise ErreurTableRelations(f"table de relations {cfg.relation_table} illisible : {exc}") from exc
+    cles = [k for k in cfg.account_keys if k in table.columns]
+    if not cles:
+        raise ErreurTableRelations(
+            f"la table de relations {cfg.relation_table} n'a aucune des clés {list(cfg.account_keys)}"
+        )
+    table = table.withColumn("_a1", normaliser_acte(F.col(cfg.rel_act1_col), cfg.acte_prefix_pattern)).withColumn(
+        "_a2", normaliser_acte(F.col(cfg.rel_act2_col), cfg.acte_prefix_pattern)
+    )
+    return table, cles
+
+
+def construire_index_relations(
+    spark: SparkSession, cfg: PipelineConfig
+) -> tuple[tuple[str, ...], dict[tuple[str, ...], list[tuple[str, str]]]] | None:
+    """Étape 3 : paires d'actes par compte, ou None si aucun niveau n'utilise les relations.
+
+    La table est petite devant les écritures (une ligne par paire d'actes et par compte) :
+    elle est collectée sur le driver puis diffusée. Si elle est requise et illisible, le
+    run s'arrête : sans relations, le niveau N4 ne trouverait rien, en silence.
+
+    Returns:
+        (clés de compte, {valeurs des clés: [(acte_1, acte_2), ...]})
+    """
+    if not cfg.relations_requises:
+        return None
+    table, cles = _lire_table_relations(spark, cfg)
+    lignes = table.select(*cles, cfg.rel_act1_col, cfg.rel_act2_col).toPandas()
+    motif = cfg.acte_prefix_pattern
+
+    def normaliser(valeur: Any) -> str:  # même règle que normaliser_acte, en Python
+        if pd.isna(valeur):
+            return ""
+        texte = str(valeur).strip()
+        if motif:
+            texte = re.sub(motif, "", texte)
+        return texte.strip().lower()
+
+    actes_1 = lignes[cfg.rel_act1_col].map(normaliser).tolist()
+    actes_2 = lignes[cfg.rel_act2_col].map(normaliser).tolist()
+    valeurs_cles = [lignes[k].fillna("").astype(str).str.strip().tolist() for k in cles]
+    paires: dict[tuple[str, ...], set[tuple[str, str]]] = {}
+    for pos, paire in enumerate(zip(actes_1, actes_2, strict=True)):
+        compte = tuple(valeurs[pos] for valeurs in valeurs_cles)
+        paires.setdefault(compte, set()).add(paire)
+    log.info(f"  Relations : {len(lignes):,} lignes, {len(paires):,} comptes, clés {cles}")
+    return tuple(cles), {compte: sorted(p) for compte, p in paires.items()}
+
+
+def _colonnes_solveur(df: DataFrame, cfg: PipelineConfig) -> list[Any]:
+    """Seules les colonnes utiles au solveur sont envoyées aux exécuteurs.
+
+    Chaque clé de preuve part sous le nom ``_cle_<clé>``, sans espaces, avec null et les
+    valeurs bouche-trou (``valeurs_cle_vides``) lues comme "" (aucune preuve).
+    """
+    presentes = set(df.columns)
+    colonnes: list[Any] = [*cfg.account_keys, cfg.idx_col, cfg.amount_col, COL_TIMEOUT]
+    if cfg.relations_requises and COL_ACTE in presentes:
+        colonnes.append(COL_ACTE)
+    if COL_JOUR in presentes:
+        colonnes.append(COL_JOUR)
+    if cfg.r3_scope:
+        colonnes += [c for c in (cfg.account_type_col, cfg.category_type_col) if c in presentes and c not in colonnes]
+    bouche_trous = list(cfg.valeurs_cle_vides)
+    for cle in cfg.cles_preuve:
+        nom = cfg.colonne_de(cle)
+        if nom in presentes:
+            valeur = F.coalesce(F.trim(F.col(nom).cast("string")), F.lit(""))
+            if bouche_trous:
+                valeur = F.when(valeur.isin(bouche_trous), F.lit("")).otherwise(valeur)
+            colonnes.append(valeur.alias(PREFIXE_CLE + cle))
+        else:
+            log.warning(f"  Colonne {nom} ({cle}) absente : les niveaux qui l'utilisent ne trouvent rien")
+    return colonnes
+
+
+# =============================================================================
+# 7. SPARK — UDF distribuée (un appel applyInPandas par périmètre)
+# =============================================================================
+
+
+def schema_sortie(cfg: PipelineConfig) -> StructType:
+    """Schéma de sortie de la UDF : une ligne par écriture."""
+    return StructType(
+        [
+            StructField(cfg.idx_col, LongType(), False),
+            StructField(COL_ID, StringType(), True),
+            StructField(COL_SOURCE, StringType(), False),
+            StructField(COL_STATUT, StringType(), True),
+            StructField(COL_BASE, StringType(), True),
+            StructField(COL_CONFIANCE, StringType(), True),
+            StructField(COL_PASSE, StringType(), True),
+            StructField(COL_TAILLE, IntegerType(), True),
+            StructField(COL_PREUVE, StringType(), True),
+            StructField(COL_MOTIF, StringType(), True),
+        ]
+    )
+
+
+def _serialiser_par_valeur() -> None:
+    """Rend ce module sérialisable par valeur (cloudpickle).
+
+    Importé depuis un fichier du workspace, le module n'est pas forcément importable
+    sur les exécuteurs : la UDF y échouerait (ModuleNotFoundError). Déclaré « par
+    valeur », son code part avec la UDF. Sans effet si le code est dans le notebook.
+    """
+    module = sys.modules.get(__name__)
+    if __name__ == "__main__" or module is None:
+        return
+    try:
+        from pyspark import cloudpickle
+
+        cloudpickle.register_pickle_by_value(module)
+    except Exception as exc:  # PySpark ancien : le module doit alors être importable partout
+        log.warning(f"  Sérialisation par valeur indisponible ({exc}) : le module doit être installé sur le cluster")
+
+
+def _diffuser(spark: SparkSession, valeur: Any) -> Callable[[], Any]:
+    """Diffuse une valeur aux exécuteurs (broadcast) ; renvoie une fonction de lecture.
+
+    Sur un cluster sans SparkContext (Spark Connect, accès partagé), la valeur part
+    avec la UDF à la place.
+    """
+    try:
+        diffusee = spark.sparkContext.broadcast(valeur)
+        return lambda: diffusee.value
+    except Exception:
+        log.info("  SparkContext indisponible : les relations partent avec la UDF")
+        return lambda: valeur
+
+
+def construire_udf(
+    spark: SparkSession, cfg: PipelineConfig, index_relations: Any
+) -> Callable[[pd.DataFrame], pd.DataFrame]:
+    """Étape 4 : fonction passée à ``groupBy(...).applyInPandas``.
+
+    Les paramètres voyagent avec la fonction ; les relations, plus volumineuses, sont
+    diffusées une seule fois (données Python simples : dict, tuples, chaînes).
+    """
+    _serialiser_par_valeur()
+    cles_relations, paires = index_relations if index_relations is not None else ((), None)
+    pe = ParametresExecuteur.depuis_config(cfg, cles_relations)
+    lire_relations = _diffuser(spark, paires) if paires is not None else (lambda: None)
+
+    def resoudre(groupe: pd.DataFrame) -> pd.DataFrame:
+        return resoudre_groupe(groupe, pe, lire_relations())
+
+    return resoudre
+
+
+# =============================================================================
+# 8. POST-TRAITEMENT — statistiques par compte, cohérence par paquet
+# =============================================================================
+# Les indicateurs signalent, ils ne bloquent pas : un paquet KO reste lettré.
+# Une règle dont les colonnes ou la configuration manquent vaut 0 (désactivée).
+
+
+def postprocess(spark: SparkSession, df_detail: DataFrame, cfg: PipelineConfig) -> tuple[DataFrame, DataFrame | None]:
+    """Étape 6 : (statistiques par compte, cohérence par paquet ou None s'il n'y a aucun paquet)."""
+    df_stats = stats_par_compte(df_detail, cfg)
+    df_paquets = df_detail.filter(F.col(COL_ID).isNotNull())  # CP_SAT et A_REVOIR
+    if df_paquets.isEmpty():
+        log.warning("Aucun paquet dans ce run")
+        return df_stats, None
+    df_coherence = (
+        coherence_par_paquet(df_paquets, cfg)
+        .join(score_relation(spark, df_paquets, cfg), on=COL_ID, how="left")
+        .fillna({"SCORE_RELATION": 0, "LABEL_RELATION": "INCONNUE"})
+    )
+    return _ajouter_pire_cas(df_stats, df_coherence, df_paquets, cfg), df_coherence
+
+
+def stats_par_compte(df_detail: DataFrame, cfg: PipelineConfig) -> DataFrame:
+    """Une ligne par compte : nombres par source, volume lettré, taux de lettrage."""
+    source = F.col(COL_SOURCE)
+    montant = F.abs(F.col(cfg.amount_col))
+
+    def compter_si(condition: Column) -> Column:
+        return F.sum(F.when(condition, 1).otherwise(0))
+
+    return (
+        df_detail.groupBy(*cfg.account_keys)
+        .agg(
+            F.count("*").alias("nb_postes_total"),
+            compter_si(source.isin(*SOURCES_LETTREES)).alias("nb_lettres"),
+            compter_si(source == SRC_EXACT).alias("nb_exact"),
+            compter_si(source == SRC_A_REVOIR).alias("nb_a_revoir"),
+            compter_si(source == SRC_RESIDUEL).alias("nb_residuels"),
+            compter_si(source == SRC_NON_TRAITE).alias("nb_non_traites"),
+            F.sum(F.when(source.isin(*SOURCES_LETTREES), montant).otherwise(0)).alias("volume_lettre"),
+            F.sum(montant).alias("volume_total"),
+        )
+        .withColumn("taux_lettrage_pct", F.round(F.col("nb_lettres") / F.col("nb_postes_total") * 100, 2))
+    )
+
+
+def coherence_par_paquet(df_paquets: DataFrame, cfg: PipelineConfig) -> DataFrame:
+    """Une ligne par paquet : mesures et drapeaux (OK_* = contrôle passé, KO_* = règle enfreinte)."""
+    presentes = set(df_paquets.columns)
+    montant = F.col(cfg.amount_col)
+    agregats = [
+        F.count("*").alias("NB_POSTES_GRP"),
+        F.round(F.sum(montant), 4).alias("SOMME_NETTE"),
+        F.sum(F.when(montant > 0, 1).otherwise(0)).alias("NB_DEBITS"),
+        F.sum(F.when(montant < 0, 1).otherwise(0)).alias("NB_CREDITS"),
+    ]
+    if cfg.partner_col in presentes:
+        agregats.append(F.countDistinct(cfg.partner_col).alias("NB_PARTNERS"))
+    if cfg.external_ref_col in presentes:
+        agregats.append(F.countDistinct(cfg.external_ref_col).alias("NB_EXT_REFS"))
+    if cfg.main_txn_col in presentes:
+        agregats.append(F.countDistinct(cfg.main_txn_col).alias("NB_MAIN_TXN"))
+    if cfg.posting_date_col in presentes:
+        date = _lire_date(cfg.posting_date_col)
+        agregats.append(F.datediff(F.max(date), F.min(date)).alias("ECART_JOURS"))
+    if cfg.doc_type_col in presentes and cfg.r1_doc_types:
+        r1 = F.col(cfg.doc_type_col).isin(list(cfg.r1_doc_types))
+        agregats.append(F.sum(F.when(r1, 1).otherwise(0)).alias("_r1_docs"))
+    if cfg.doc_type_col in presentes and cfg.r2_doc_types:
+        r2 = F.col(cfg.doc_type_col).isin(list(cfg.r2_doc_types))
+        agregats.append(F.sum(F.when(r2, 1).otherwise(0)).alias("_r2_docs"))
+    for nom in (COL_SOURCE, COL_STATUT, COL_BASE, COL_CONFIANCE, COL_PASSE, COL_PREUVE, COL_MOTIF):
+        if nom in presentes:  # même valeur pour tous les membres d'un paquet
+            agregats.append(F.first(nom, ignorenulls=True).alias(nom))
+
+    df = (
+        df_paquets.groupBy(COL_ID)
+        .agg(*agregats)
+        .withColumn("OK_SOMME", (F.abs(F.col("SOMME_NETTE")) <= cfg.tolerance).cast("int"))
+        .withColumn("OK_MIX_DC", ((F.col("NB_DEBITS") > 0) & (F.col("NB_CREDITS") > 0)).cast("int"))
+    )
+    calculees = set(df.columns)
+    if "NB_PARTNERS" in calculees:
+        df = df.withColumn("OK_MONO_PARTNER", (F.col("NB_PARTNERS") == 1).cast("int"))
+    if "NB_EXT_REFS" in calculees:
+        df = df.withColumn("OK_MONO_EXT_REF", (F.col("NB_EXT_REFS") == 1).cast("int"))
+
+    # R1 : types de pièce R1 présents et étendue > r1_max_days
+    if "_r1_docs" in calculees and "ECART_JOURS" in calculees:
+        df = df.withColumn("KO_R1", ((F.col("_r1_docs") > 0) & (F.col("ECART_JOURS") > cfg.r1_max_days)).cast("int"))
+    else:
+        df = df.withColumn("KO_R1", F.lit(0))
+    # R2 : uniquement des types de pièce R2, avec plusieurs références externes
+    if "_r2_docs" in calculees and "NB_EXT_REFS" in calculees:
+        ko_r2 = (F.col("_r2_docs") == F.col("NB_POSTES_GRP")) & (F.col("NB_EXT_REFS") > 1)
+        df = df.withColumn("KO_R2", ko_r2.cast("int"))
+    else:
+        df = df.withColumn("KO_R2", F.lit(0))
+    df = df.drop(*[c for c in ("_r1_docs", "_r2_docs") if c in calculees])
+
+    # R3 : étendue > max_ecart_jours, seulement pour les paquets qui touchent le périmètre R3
+    if cfg.r3_scope and "ECART_JOURS" in calculees and {cfg.account_type_col, cfg.category_type_col} <= presentes:
+        conditions = [
+            F.col(cfg.account_type_col).isin([str(t) for t in types]) & (F.col(cfg.category_type_col) == str(cat))
+            for types, cat in cfg.r3_scope
+        ]
+        dans_r3 = reduce(lambda a, b: a | b, conditions)
+        ids_r3 = df_paquets.filter(dans_r3).select(COL_ID).distinct().withColumn("_dans_r3", F.lit(True))
+        df = (
+            df.join(ids_r3, on=COL_ID, how="left")
+            .withColumn(
+                "KO_R3_TEMPOREL",
+                F.when(F.col("_dans_r3") & (F.col("ECART_JOURS") > cfg.max_ecart_jours), 1).otherwise(0).cast("int"),
+            )
+            .drop("_dans_r3")
+        )
+    else:
+        df = df.withColumn("KO_R3_TEMPOREL", F.lit(0))
+    return df
+
+
+def score_relation(spark: SparkSession, df_paquets: DataFrame, cfg: PipelineConfig) -> DataFrame:
+    """Une ligne par paquet : meilleur niveau de relation entre ses actes
+    (2 = DEFAULT, 1 = SECONDAIRE, 0 = INCONNUE)."""
+    cles_paquet = [COL_ID] + [k for k in cfg.account_keys if k in df_paquets.columns]
+    actes = df_paquets.groupBy(*cles_paquet).agg(F.collect_set(F.col(COL_ACTE)).alias("_actes"))
+    try:
+        relations, cles = _lire_table_relations(spark, cfg)
+    except ErreurTableRelations as exc:
+        log.warning(f"Score de relation désactivé : {exc}")
+        return (
+            actes.select(COL_ID)
+            .distinct()
+            .withColumn("SCORE_RELATION", F.lit(0))
+            .withColumn("LABEL_RELATION", F.lit("INCONNUE"))
+        )
+    relations = relations.withColumn("_defaut", F.coalesce(_try_cast(cfg.rel_default_col, "INT"), F.lit(0)))
+    deux_actes = F.array_contains("_actes", F.col("_a1")) & F.array_contains("_actes", F.col("_a2"))
+    niveau = F.when(deux_actes, F.when(F.col("_defaut") == 1, 2).otherwise(1)).otherwise(0)
+    return (
+        actes.join(relations.select(*cles, "_a1", "_a2", "_defaut").distinct(), on=cles, how="left")
+        .withColumn("_niveau", niveau)
+        .groupBy(COL_ID)
+        .agg(F.max("_niveau").alias("SCORE_RELATION"))
+        .withColumn(
+            "LABEL_RELATION",
+            F.when(F.col("SCORE_RELATION") == 2, "DEFAULT")
+            .when(F.col("SCORE_RELATION") == 1, "SECONDAIRE")
+            .otherwise("INCONNUE"),
+        )
+    )
+
+
+def _ajouter_pire_cas(
+    df_stats: DataFrame, df_coherence: DataFrame, df_paquets: DataFrame, cfg: PipelineConfig
+) -> DataFrame:
+    """Ajoute à chaque compte les pires drapeaux de cohérence de ses paquets."""
+    comptes_paquets = df_paquets.select(COL_ID, *cfg.account_keys).distinct()
+    pire = (
+        df_coherence.join(comptes_paquets, on=COL_ID)
+        .groupBy(*cfg.account_keys)
+        .agg(
+            F.min("OK_SOMME").alias("min_OK_SOMME"),
+            F.min("OK_MIX_DC").alias("min_OK_MIX_DC"),
+            F.max("KO_R1").alias("max_KO_R1"),
+            F.max("KO_R2").alias("max_KO_R2"),
+            F.max("KO_R3_TEMPOREL").alias("max_KO_R3_TEMPOREL"),
+            F.max("SCORE_RELATION").alias("best_SCORE_RELATION"),
+        )
+    )
+    return df_stats.join(pire, on=cfg.account_keys, how="left")
+
+
+# =============================================================================
+# 9. HISTORIQUE DES RUNS
+# =============================================================================
+
+
+@dataclass
+class MetriquesRun:
+    """Volumes et durées d'un run."""
+
+    nb_input: int = 0
+    par_source: dict[str, int] = field(default_factory=dict)
+    par_passe: list[tuple[str, str, int, int]] = field(default_factory=list)  # (passe, source, paquets, postes)
+    nb_paquets: int = 0
+    nb_non_prouves: int = 0
+    nb_budget_depasse: int = 0
+    n_groupes: int = 0
+    n_partitions: int = 0
+    durees_s: dict[str, float] = field(default_factory=dict)
+
+    def nombre(self, source: str) -> int:
+        return self.par_source.get(source, 0)
+
+
+def _save_run_history(spark: SparkSession, cfg: PipelineConfig, m: MetriquesRun) -> None:
+    """Étape 7 : ajoute une ligne (horodatage, réglages clés, volumes, durées) à l'historique.
+
+    Écriture en append avec mergeSchema : une nouvelle colonne ne casse pas la table.
+    """
+    lettres = m.nombre(SRC_CP_SAT) + m.nombre(SRC_EXACT)
+    duree_solve = m.durees_s.get("solve", 0.0)
+    ligne = Row(
+        run_ts=datetime.now(timezone.utc).isoformat(),
+        run_label=cfg.run_label or "default",
+        version=f"{__version__}-mono",
+        input_table=cfg.input_table,
+        output_table=cfg.output_table,
+        moteur="hierarchical",
+        niveaux=" > ".join(n.nom for n in cfg.niveaux),
+        tolerance=cfg.tolerance,
+        max_model_size=cfg.max_model_size,
+        timeout_min=cfg.timeout_min,
+        timeout_max=cfg.timeout_max,
+        test_limit=cfg.test_limit or -1,
+        nb_input=m.nb_input,
+        nb_cp_sat=m.nombre(SRC_CP_SAT),
+        nb_exact=m.nombre(SRC_EXACT),
+        nb_a_revoir=m.nombre(SRC_A_REVOIR),
+        nb_residuel=m.nombre(SRC_RESIDUEL),
+        nb_non_traite=m.nombre(SRC_NON_TRAITE),
+        nb_paquets=m.nb_paquets,
+        nb_paquets_non_prouves=m.nb_non_prouves,
+        nb_budget_depasse=m.nb_budget_depasse,
+        taux_lettrage_pct=round(lettres / max(m.nb_input, 1) * 100, 2),
+        duree_total_s=round(m.durees_s.get("total", 0.0), 1),
+        duree_chargement_s=round(m.durees_s.get("chargement", 0.0), 1),
+        duree_solve_s=round(duree_solve, 1),
+        duree_postprocess_s=round(m.durees_s.get("postprocess", 0.0), 1),
+        n_groupes=m.n_groupes,
+        n_partitions=m.n_partitions,
+        groupes_par_sec=round(m.n_groupes / max(duree_solve, 0.1), 2),
+    )
+    (
+        spark.createDataFrame([ligne])
+        .write.format("delta")
+        .mode("append")
+        .option("mergeSchema", "true")
+        .saveAsTable(cfg.runs_history_table)
+    )
+    log.info(f"  Run enregistré dans {cfg.runs_history_table}")
+
+
+# =============================================================================
+# 10. ORCHESTRATION
+# =============================================================================
+
+
+def run_pipeline(spark: SparkSession, cfg: PipelineConfig) -> tuple[DataFrame, DataFrame, DataFrame | None]:
+    """Exécute le pipeline et renvoie (detail, stats, coherence).
+
+    ``detail`` est en cache : la résolution ne tourne qu'une fois, même si l'appelant
+    réutilise le DataFrame (la relancer pourrait changer le résultat des groupes
+    limités en temps). Appeler ``detail.unpersist()`` à la fin du test.
+    """
+    cfg.valider()
+    _journaliser_config(cfg)
+    t_start = time.time()
+    m = MetriquesRun()
+
+    # --- 1. Chargement et nettoyage ---
+    t0 = time.time()
+    df_charge, m.nb_input = charger_et_nettoyer(spark, cfg)
+    m.durees_s["chargement"] = time.time() - t0
+    df = df_charge
+    if cfg.filter_accounts:
+        df = filtrer_comptes(df, cfg)
+        m.nb_input = df.count()
+        log.info(f"  Après filtre comptes : {m.nb_input:,} écritures")
+
+    # --- 2. Périmètres et délais ; limite de test ---
+    df = classifier_groupes(df, cfg)
+    df_a_resoudre = df
+    if cfg.test_limit:
+        premiers = df.select(*cfg.account_keys).distinct().limit(cfg.test_limit)
+        df_a_resoudre = df.join(premiers, on=cfg.account_keys, how="inner")
+        log.info(f"  Limite de test : {cfg.test_limit} périmètres")
+
+    # --- 3. Relations ---
+    index_relations = construire_index_relations(spark, cfg)
+
+    # --- 4. Résolution ---
+    m.n_groupes = df_a_resoudre.select(*cfg.account_keys).distinct().count()
+    m.n_partitions = min(cfg.n_partitions_hint, max(m.n_groupes // _GROUPES_PAR_PARTITION, _MIN_PARTITIONS))
+    df_pret = df_a_resoudre.select(*_colonnes_solveur(df_a_resoudre, cfg)).repartition(
+        m.n_partitions, *cfg.account_keys
+    )
+    log.info(f"  {m.n_groupes:,} périmètres, {m.n_partitions} partitions ; lancement applyInPandas...")
+    udf = construire_udf(spark, cfg, index_relations)
+    t0 = time.time()
+    df_solved = df_pret.groupBy(*cfg.account_keys).applyInPandas(udf, schema=schema_sortie(cfg)).cache()
+    _compter_resultats(df_solved, m)
+    # écritures retirées avant la résolution (limite de test) : NON_TRAITE aussi
+    m.par_source[SRC_NON_TRAITE] = m.nombre(SRC_NON_TRAITE) + m.nb_input - sum(m.par_source.values())
+    m.durees_s["solve"] = time.time() - t0
+    log.info(f"  Résolution : {m.durees_s['solve']:.0f}s")
+
+    # --- 5. Détail = colonnes source + résultat ; non envoyées au solveur -> NON_TRAITE ---
+    colonnes_source = df.drop(*[c for c in COLS_RESULTAT if c in df.columns], COL_TAILLE_GRP, COL_TIMEOUT, COL_JOUR)
+    df_detail = (
+        colonnes_source.join(df_solved, on=cfg.idx_col, how="left")
+        .withColumn(COL_SOURCE, F.coalesce(F.col(COL_SOURCE), F.lit(SRC_NON_TRAITE)))
+        .cache()
+    )
+    df_detail.count()  # matérialise avant de libérer les caches intermédiaires
+    df_solved.unpersist()
+    df_charge.unpersist()
+    if cfg.save_results:
+        _ecraser(df_detail, cfg.output_table)
+
+    # --- 6. Statistiques et cohérence ---
+    t0 = time.time()
+    df_stats, df_coherence = postprocess(spark, df_detail, cfg)
+    if cfg.save_results:
+        _ecraser(df_stats, cfg.output_stats_table)
+        if df_coherence is not None:
+            _ecraser(df_coherence, cfg.output_coherence_table)
+    m.durees_s["postprocess"] = time.time() - t0
+    m.durees_s["total"] = time.time() - t_start
+
+    # --- 7. Résumé et historique ---
+    _journaliser_resume(m)
+    if cfg.save_results:
+        _save_run_history(spark, cfg, m)
+    else:
+        log.info("  save_results=False (mode test) : rien n'est écrit")
+    return df_detail, df_stats, df_coherence
+
+
+def _compter_resultats(df_solved: DataFrame, m: MetriquesRun) -> None:
+    """Nombres par source, paquets par niveau, paquets non prouvés et budgets dépassés."""
+    m.par_source = {r[COL_SOURCE]: r["count"] for r in df_solved.groupBy(COL_SOURCE).count().collect()}
+    paquets = df_solved.filter(F.col(COL_ID).isNotNull())
+    lignes = (
+        paquets.groupBy(COL_PASSE, COL_SOURCE)
+        .agg(F.countDistinct(COL_ID).alias("paquets"), F.count("*").alias("postes"))
+        .collect()
+    )
+    m.par_passe = sorted((r[COL_PASSE], r[COL_SOURCE], r["paquets"], r["postes"]) for r in lignes)
+    m.nb_paquets = sum(r[2] for r in m.par_passe)
+    m.nb_non_prouves = paquets.filter(~F.col(COL_STATUT).isin(*STATUTS_PROUVES)).select(COL_ID).distinct().count()
+    m.nb_budget_depasse = df_solved.filter(F.col(COL_STATUT) == STATUT_BUDGET).count()
+
+
+def _ecraser(df: DataFrame, table: str) -> None:
+    """Écrit un DataFrame en Delta (overwrite, schéma remplacé)."""
+    log.info(f"  Écriture : {table}")
+    df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+
+
+def _journaliser_config(cfg: PipelineConfig) -> None:
+    log.info("=" * 70)
+    log.info(f"  LETTRAGE HIÉRARCHIQUE {__version__} (mono-fichier)")
+    log.info("=" * 70)
+    log.info(f"  {cfg.input_table} -> {cfg.output_table}")
+    log.info(f"  périmètre={cfg.account_keys} tolérance={cfg.tolerance} étendue max={cfg.ecart_max_jours}")
+    for k, n in enumerate(cfg.niveaux, start=1):
+        log.info(
+            f"  niveau {k} {n.nom} : preuve={n.preuve} taille_max={n.taille_max} "
+            f"étendues={list(n.etendues_jours)} échéances_interchangeables={n.echeances_interchangeables}"
+        )
+    log.info(
+        f"  cle_conflit={cfg.cle_conflit} clé grossière > {cfg.cle_grossiere_max_ecritures} écritures "
+        f"sur > {cfg.cle_grossiere_ecart_jours} j ; revue : non prouvés={cfg.router_non_prouves} "
+        f"ambigus={cfg.router_ambigus}"
+    )
+
+
+def _journaliser_resume(m: MetriquesRun) -> None:
+    lettres = m.nombre(SRC_CP_SAT) + m.nombre(SRC_EXACT)
+    taux = lettres / max(m.nb_input, 1) * 100
+    total = m.durees_s.get("total", 0.0)
+    log.info("")
+    log.info("=" * 70)
+    log.info("  RÉSUMÉ PIPELINE")
+    log.info("=" * 70)
+    log.info(f"  Input          : {m.nb_input:,} postes")
+    log.info(f"  CP_SAT         : {m.nombre(SRC_CP_SAT):,} ({taux:.1f}%)")
+    log.info(f"  A_REVOIR       : {m.nombre(SRC_A_REVOIR):,}")
+    log.info(f"  RESIDUEL       : {m.nombre(SRC_RESIDUEL):,}")
+    log.info(f"  NON_TRAITE     : {m.nombre(SRC_NON_TRAITE):,}")
+    log.info(f"  Paquets        : {m.nb_paquets:,} (non prouvés : {m.nb_non_prouves:,})")
+    if m.nb_budget_depasse:
+        log.info(f"  Budget dépassé : {m.nb_budget_depasse:,} postes non examinés jusqu'au bout")
+    log.info("  Par niveau     : PASSE / SOURCE -> paquets (postes)")
+    for passe, source, paquets, postes in m.par_passe:
+        log.info(f"    {passe:<24} {source:<9} {paquets:>9,} ({postes:,})")
+    log.info(f"  Durée totale   : {total:.0f}s ({total / 60:.1f} min)")
+    log.info("=" * 70)
+
+
+# =============================================================================
+# 11. OUTILS DE TEST
+# =============================================================================
+
+
+def resume_par_niveau(df_detail: DataFrame) -> DataFrame:
+    """Paquets et postes par PASSE, SOURCE_LETTRAGE et MOTIF_REVUE (à passer à display)."""
+    return (
+        df_detail.filter(F.col(COL_ID).isNotNull())
+        .groupBy(COL_PASSE, COL_SOURCE, COL_MOTIF)
+        .agg(F.countDistinct(COL_ID).alias("nb_paquets"), F.count("*").alias("nb_postes"))
+        .orderBy(COL_PASSE, COL_SOURCE, COL_MOTIF)
+    )
+
+
+def profiler_donnees(spark: SparkSession, cfg: PipelineConfig, top: int = 20) -> dict[str, DataFrame]:
+    """Profil de la table source avant un premier run (sans résolution).
+
+    Returns:
+        "perimetres" : nombre de périmètres et quantiles de leur taille (p50, p90, p99, max) ;
+            un périmètre géant rend la résolution lente.
+        "cles_frequentes" : les ``top`` valeurs les plus fréquentes de chaque clé de preuve ;
+            une valeur bouche-trou ("0", "-", "N/A") est à déclarer dans valeurs_cle_vides.
+    """
+    df = spark.table(cfg.input_table)
+    tailles = df.groupBy(*cfg.account_keys).count()
+    perimetres = tailles.agg(
+        F.count("*").alias("nb_perimetres"),
+        F.expr("percentile_approx(`count`, 0.5)").alias("p50"),
+        F.expr("percentile_approx(`count`, 0.9)").alias("p90"),
+        F.expr("percentile_approx(`count`, 0.99)").alias("p99"),
+        F.max("count").alias("max"),
+    )
+    frequentes = []
+    for cle in cfg.cles_preuve:
+        nom = cfg.colonne_de(cle)
+        if nom in df.columns:
+            valeur = F.coalesce(F.trim(F.col(nom).cast("string")), F.lit(""))
+            frequentes.append(
+                df.groupBy(valeur.alias("valeur"))
+                .count()
+                .orderBy(F.desc("count"))
+                .limit(top)
+                .select(F.lit(cle).alias("cle"), F.lit(nom).alias("colonne"), "valeur", F.col("count").alias("nb"))
+            )
+    resultat = {"perimetres": perimetres}
+    if frequentes:
+        resultat["cles_frequentes"] = reduce(DataFrame.unionByName, frequentes)
+    return resultat
+
+
+def auto_test() -> bool:
+    """Contrôle rapide du moteur sur des cas construits, sans Spark ni données client.
+
+    À lancer une fois sur le cluster après ``%pip install ortools`` : vérifie qu'OR-Tools
+    fonctionne et que les règles donnent le résultat attendu. Lève AssertionError sinon.
+    """
+    params = ParametresMoteur(tuple(NIVEAUX_DEFAUT), cle_conflit="matching_key")
+
+    def lettrer(ecritures: list[tuple], paires: Sequence[tuple[str, str]] = ()) -> dict[tuple[int, ...], Paquet]:
+        # écriture = (centimes, jour, acte, code, réf. complémentaire, réf. externe)
+        cles = {
+            "matching_key": [e[3] for e in ecritures],
+            "complementary_ref": [e[4] for e in ecritures],
+            "external_ref": [e[5] for e in ecritures],
+        }
+        r = lettrer_perimetre(
+            [e[0] for e in ecritures],
+            [e[1] for e in ecritures],
+            [e[2] for e in ecritures],
+            cles,
+            list(paires),
+            params,
+            time.time() + 60,
+        )
+        return {tuple(sorted(p.membres)): p for p in r.paquets}
+
+    def cas_niveau() -> bool:
+        r = lettrer(
+            [
+                (10000, 0, "", "H", "R", ""),
+                (-6000, 5, "", "H", "", ""),
+                (-4000, 10, "", "H", "", ""),
+                (-10000, 1, "", "", "R", ""),
+            ]
+        )
+        return list(r) == [(0, 1, 2)] and r[(0, 1, 2)].passe == "N1_CODE"
+
+    def cas_lettrage_partiel() -> bool:
+        r = lettrer([(100000, 0, "", "H1", "", "X1"), (-40000, 10, "", "H1", "", ""), (-60000, 90, "", "", "", "X1")])
+        p = r.get((0, 1, 2))
+        return p is not None and p.passe == "N3_REF_EXTERNE" and p.preuve == "matching_key=H1 ; external_ref=X1"
+
+    def cas_etendues() -> bool:
+        r = lettrer(
+            [
+                (500, 0, "i1", "", "", ""),
+                (-500, 20, "p1", "", "", ""),
+                (700, 0, "i2", "", "", ""),
+                (-700, 60, "p2", "", "", ""),
+                (900, 0, "i3", "", "", ""),
+                (-900, 200, "p3", "", "", ""),
+            ],
+            [("i1", "p1"), ("i2", "p2"), ("i3", "p3")],
+        )
+        attendu = {(0, 1): "N4_RELATION_F30", (2, 3): "N4_RELATION_F90", (4, 5): "N4_RELATION_FMAX"}
+        return {m: p.passe for m, p in r.items()} == attendu
+
+    def cas_sans_preuve() -> bool:
+        return lettrer([(12345, 0, "", "", "", ""), (-12345, 1, "", "", "", "")]) == {}
+
+    def cas_ambigu() -> bool:
+        r = lettrer([(100, 0, "", "H", "", ""), (-100, 1, "", "H", "", ""), (-100, 2, "", "H", "", "")])
+        return [p.confiance for p in r.values()] == [CONF_AMBIGU]
+
+    def cas_echeances() -> bool:
+        ecritures = []
+        for mois in range(6):
+            ecritures += [(25000, 30 * mois, "issue", "", "", ""), (-25000, 30 * mois + 5, "collect", "", "", "")]
+        r = lettrer(ecritures, [("issue", "collect")])
+        paires_attendues = [(2 * k, 2 * k + 1) for k in range(6)]
+        return sorted(r) == paires_attendues and {p.confiance for p in r.values()} == {CONF_UNIVOQUE}
+
+    def cas_conflit() -> bool:
+        r = lettrer([(100, 0, "", "A", "R", ""), (-100, 3, "", "B", "R", "")])
+        return [p.alertes for p in r.values()] == [(MOTIF_CONFLIT_CODE,)]
+
+    def cas_cle_grossiere() -> bool:
+        bruit = [(1111 * k, 50 * k, "", "G", "", "") for k in range(1, 5)]
+        r = lettrer([(10000, 0, "", "G", "", ""), (-10000, 200, "", "G", "", ""), *bruit])
+        return [p.alertes for p in r.values()] == [(MOTIF_CLE_GROSSIERE,)]
+
+    cas = [
+        ("un meilleur niveau passe avant un paquet plus petit", cas_niveau),
+        ("preuves cumulées : lettrage partiel retrouvé en N3", cas_lettrage_partiel),
+        ("relations : une étendue par rang (F30, F90, FMAX)", cas_etendues),
+        ("sans preuve, pas de paquet (pas de niveau « montant seul »)", cas_sans_preuve),
+        ("deux partenaires identiques : paquet ambigu", cas_ambigu),
+        ("échéances mensuelles identiques : appariées dans l'ordre, univoques", cas_echeances),
+        ("deux codes différents dans un paquet : CONFLIT_CODE", cas_conflit),
+        ("clé portée par beaucoup d'écritures sur une longue étendue : CLE_GROSSIERE", cas_cle_grossiere),
+    ]
+    echecs = []
+    for nom, fonction in cas:
+        ok = fonction()
+        log.info(f"  {'OK   ' if ok else 'ÉCHEC'} {nom}")
+        if not ok:
+            echecs.append(nom)
+    if echecs:
+        raise AssertionError(f"auto_test : {len(echecs)} cas en échec : {echecs}")
+    log.info(f"auto_test : {len(cas)}/{len(cas)} cas OK (OR-Tools opérationnel)")
+    return True
